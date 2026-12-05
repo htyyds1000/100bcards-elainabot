@@ -360,12 +360,13 @@ def render(person: dict, scene_pixels: bytes, width: int = DEFAULT_W,
     score_x = int(cx1 - score_layer.width)
     img.alpha_composite(score_layer, (score_x, int(row_top + (row_h - score_layer.height) / 2)))
 
-    # 分数下方的点线（只覆盖分数宽度）
-    dash_y = row_top + (row_h - score_layer.height) / 2 + score_layer.height + 0.25 * cqi
-    dash = max(2.0, 0.3 * name_size)
-    x = score_x
-    while x < cx1:
-        ImageDraw.Draw(img).line([(x, dash_y), (min(x + dash, cx1), dash_y)],
+    # 分数下方的点线：居中在数字正下方
+    dash_y = row_top + (row_h - score_layer.height) / 2 + score_layer.height + 0.3 * cqi
+    span = score_layer.width * 0.86
+    dash = max(2.0, 0.26 * name_size)
+    x = score_x + (score_layer.width - span) / 2
+    while x < score_x + (score_layer.width + span) / 2:
+        ImageDraw.Draw(img).line([(x, dash_y), (x + min(dash, score_x + score_layer.width - x), dash_y)],
                                  fill=(34, 27, 37, 90), width=max(1, int(1.5 * k)))
         x += dash * 2.2
 
@@ -469,10 +470,7 @@ def render(person: dict, scene_pixels: bytes, width: int = DEFAULT_W,
 
     # ---------- 天赋（全部显示；放不下时逐级缩字号）----------
     _text(img, (cx0, cy), '天赋', small_size, MUTED, tracking=0.2 * small_size)
-    collect_index = person.get('collectIndex')
-    if show_collect_index and collect_index:
-        _text(img, (cx1, cy), f'#{int(collect_index):04d}', max(1, int(small_size * 1.05)),
-              MUTED, anchor='ra', tracking=0.06 * small_size)
+
     cy += small_size * 2.1
     tags = person.get('tags') or []
     if not tags:
@@ -490,6 +488,12 @@ def render(person: dict, scene_pixels: bytes, width: int = DEFAULT_W,
         for item in rows:
             item['y'] = cy + item['row'] * size * 2.1
         _paint_tags(img, rows, size, cqi)
+    # 收藏序号：卡片右下角
+    collect_index = person.get('collectIndex')
+    if show_collect_index and collect_index:
+        _text(img, (rx1 - 4 * cqi, ry1 - 3.4 * cqi), f'#{int(collect_index):04d}',
+              max(1, int(small_size * 1.15)), MUTED, anchor='ra', tracking=0.06 * small_size)
+
     return img.convert('RGB')
 
 

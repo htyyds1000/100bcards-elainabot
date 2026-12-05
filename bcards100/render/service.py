@@ -647,7 +647,7 @@ def render_tiles_png(title: str, tiles, *, width: int | None = None, cols: int =
         footer_h = int(foot_size * 2.0) if footer else 0
         height = header + rows * tile_h + (rows - 1) * gap + footer_h + pad
 
-        image = Image.new('RGBA', (out_width, height), (0x1a, 0x18, 0x28, 0xFF))
+        image = Image.new('RGBA', (out_width, height), (0xF6, 0xF3, 0xEC, 0xFF))
         draw = ImageDraw.Draw(image)
         draw_ui_text(draw, (pad, int(title_size * 0.5)), title, title_size, '#f3ead9', 'la')
 
@@ -679,7 +679,7 @@ def render_tiles_png(title: str, tiles, *, width: int | None = None, cols: int =
                                             max(4, int(tile_w * 0.03)))
                 cover = dw.linear_gradient((art_box[2] - art_box[0], art_box[3] - art_box[1]),
                                           _stops([dw.mix(stock[0], '#000000', 0.35),
-                                                  dw.mix(stock[-1], '#ffffff', 0.18)]),
+                                                  dw.mix(stock[-1], '#221b25', 0.18)]),
                                           (art_box[0], art_box[1]),
                                           (art_box[2], art_box[3]))
                 image.paste(cover, (art_box[0], art_box[1]), cover_mask)
@@ -688,7 +688,7 @@ def render_tiles_png(title: str, tiles, *, width: int | None = None, cols: int =
                     fonts.draw_text(draw, ((art_box[0] + art_box[2]) / 2,
                                            (art_box[1] + art_box[3]) / 2 - name_size * 0.6),
                                     label[:6], fonts.font(max(12, int(tile_w * 0.12)), 'bold'),
-                                    (255, 255, 255, 225), 'ma')
+                                    (0x22, 0x1b, 0x25, 225), 'ma')
             ty = y + scene_h + 8
             draw_ui_text(draw, (x + 8, ty), str(tile.get('title', ''))[:16], name_size,
                          card_image.INK, 'la')

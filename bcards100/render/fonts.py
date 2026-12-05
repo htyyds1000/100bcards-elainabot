@@ -119,13 +119,17 @@ def draw_text(draw, xy, text, fonts: FontSet, fill, anchor: str = 'la',
         x -= total / 2
     elif anchor == 'ra':
         x -= total
+    ascent, descent = fonts.cjk.getmetrics()
     if valign == 'middle':
-        ascent, descent = fonts.cjk.getmetrics()
         y += (ascent - descent) / 2
+        ascent, descent = fonts.cjk.getmetrics()
+    baseline = y + ascent
     for cjk, run in split_runs(text):
         f = runs_font(fonts, cjk)
         for ch in run:
-            draw.text((x, y), ch, font=f, fill=fill, anchor='la',
+            # anchor='ls'（左侧基线）：汉字与拉丁/数字共享同一条基线，
+            # 否则数字会因为字体 ascent 不同而"悬"在汉字上方
+            draw.text((x, baseline), ch, font=f, fill=fill, anchor='ls',
                       stroke_width=stroke_width, stroke_fill=stroke_fill)
             x += f.getlength(ch) + (tracking if tracking else 0)
     return total
