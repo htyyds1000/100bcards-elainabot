@@ -389,9 +389,13 @@ def render(person: dict, scene_pixels: bytes, width: int = DEFAULT_W,
         wx = cx0 + 2.6 * cqi
         _text(img, (wx, cy), '此时的愿望', wish_size, (60, 49, 64, 255), tracking=0)
         label_w = measure(font(wish_size, 'bold'), '此时的愿望')
-        _text(img, (wx + label_w + wish_size * 0.2, cy), f"「{person['wish']}」", wish_size,
-              '#3c3140')
-        cy += wish_size * 2.2 + 1.4 * cqi
+        text_x = wx + label_w + wish_size * 0.2
+        # 愿望可能很长：按可用宽度折行，避免溢出卡面右侧
+        lines = _wrap(f"「{person['wish']}」", wish_size, (cx0 + cw) - text_x)
+        for i, line in enumerate(lines[:3]):
+            _text(img, (text_x if i == 0 else wx, cy + i * wish_size * 1.55), line,
+                  wish_size, '#3c3140')
+        cy += wish_size * 1.55 * len(lines[:3]) + 1.0 * cqi
 
     # 六维雷达
     radar_h = cw * 160 / 240
@@ -490,6 +494,22 @@ def card_rank_label(person: dict) -> str:
 def card_uid(person: dict) -> str:
     """存档/分享用的 uid，等于原版 personKey。"""
     return f"{int(person['id'])}:{int(person['age'])}"
+
+
+def _wrap(text: str, size: int, max_width: float) -> list[str]:
+    """按像素宽度贪心折行（中英混排都按字符累加）。"""
+    fonts = font(size, 'bold')
+    lines, current = [], ''
+    for ch in text:
+        candidate = current + ch
+        if current and measure(fonts, candidate) > max_width:
+            lines.append(current)
+            current = ch
+        else:
+            current = candidate
+    if current:
+        lines.append(current)
+    return lines
 
 
 def _ink(text: str, size: int, fill):
