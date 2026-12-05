@@ -42,12 +42,28 @@ def shade(value: str, k: float) -> str:
     return 'rgb(%d,%d,%d)' % tuple(max(0, min(255, v)) for v in out)
 
 
+def _lerp(parsed, t):
+    """在 stops 上做线性插值（parsed 为 [(位置, (r,g,b,a)), …]）。"""
+    if t <= parsed[0][0]:
+        return parsed[0][1]
+    for i in range(1, len(parsed)):
+        pos, color = parsed[i]
+        if t <= pos:
+            prev_pos, prev_color = parsed[i - 1]
+            span = (pos - prev_pos) or 1e-9
+            f = (t - prev_pos) / span
+            return tuple(int(round(prev_color[j] + (color[j] - prev_color[j]) * f))
+                         for j in range(4))
+    return parsed[-1][1]
+
+
 def linear_gradient(size, stops, start=(0, 0), end=None):
     """线性渐变图（stops 为 [(位置0..1, 颜色)]，颜色可为 '#rrggbb' 或 RGBA 元组）。
 
-    用 numpy 逐通道插值；没有 numpy 时退化为低分辨率采样后放大（视觉等价）。
+    有 numpy 时逐像素向量化；没有 numpy 时在 64×64 的小图上用纯 Python 采样再放大
+    ——**不做递归**（早期版本在无 numpy 环境下会递归到 RecursionError）。
     """
-    w, h = int(size[0]), int(size[1])
+    w, h = max(1, int(size[0])), max(1, int(size[1]))
     if end is None:
         end = (w, 0)
     x0, y0 = start
@@ -59,12 +75,20 @@ def linear_gradient(size, stops, start=(0, 0), end=None):
         rgb = color if isinstance(color, tuple) else hex_rgb(color)
         if len(rgb) == 3:
             rgb = (*rgb, 255)
-        parsed.append((float(pos), tuple(rgb)))
+        parsed.append((float(pos), tuple(int(v) for v in rgb)))
     try:
         import numpy as np
-    except ImportError:  # 低分辨率采样 + 放大
-        small = linear_gradient((max(2, w // 8), max(2, h // 8)), stops, (x0 / 8, y0 / 8),
-                                (x1 / 8, y1 / 8))
+    except ImportError:
+        sw, sh = max(2, min(64, w)), max(2, min(64, h))
+        small = Image.new('RGBA', (sw, sh))
+        pixels = small.load()
+        for y in range(sh):
+            sy = (y + 0.5) * h / sh
+            for x in range(sw):
+                sx = (x + 0.5) * w / sw
+                t = ((sx - x0) * dx + (sy - y0) * dy) / length_sq
+                t = 0.0 if t < 0.0 else (1.0 if t > 1.0 else t)
+                pixels[x, y] = _lerp(parsed, t)
         return small.resize((w, h), Image.BILINEAR)
     ys, xs = np.mgrid[0:h, 0:w]
     t = ((xs - x0) * dx + (ys - y0) * dy) / length_sq
