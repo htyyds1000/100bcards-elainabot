@@ -31,7 +31,7 @@ DEFAULT_CONFIG = {
         'cache_mb': 64,
     },
     'gameplay': {
-        'base_pack_size': 5,
+        'base_pack_size': 0,
         'market_refresh_hint': True,
     },
     'gift': {

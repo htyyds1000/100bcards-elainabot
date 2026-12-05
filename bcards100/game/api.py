@@ -392,12 +392,19 @@ def open_pack(user_id, pack_key: str | None = None, count: int | None = None) ->
         save = store.get_save(user_id)
         packs = module('packs')
         target = pack_key or current_pack(user_id)
+        kind_key = str(target).split(':')[0]
+        is_famous = bool((game_data.PACK_KINDS.get(kind_key) or {}).get('famous'))
         if count is None:
             try:
-                count = int(runtime.config_get('gameplay.base_pack_size', 5) or 0)
+                count = int(runtime.config_get('gameplay.base_pack_size', 0) or 0)
             except (TypeError, ValueError):
                 count = 0
-        target = pack_with_size(target, count)
+        # 名人包在原版里只能是 :1（validPackKey 的限制），改写张数会导致
+        # 存档里不存在 'famous:N' 这个包 → 不扣包、等于免费无限开
+        if is_famous:
+            target = f'{kind_key}:1'
+        elif count:
+            target = pack_with_size(target, count)
         collect: list[int] = []
         if packs is not None:
             fn = (getattr(packs, 'open_pack', None)

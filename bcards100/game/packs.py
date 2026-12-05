@@ -1,13 +1,33 @@
 """抽卡体系（原版 100bcards 的 pack 系统 1:1 移植）。
 
-对应原版 `analysis/game_original.js` 的这几段：
+对应原版 `analysis/game_original.js` 的这几段（行号即原文件行号）：
 
-- 卡包定义与工具：`PACK_KINDS` 等（7534~7534 起的 `PACK_KINDS` 段）
-- 稀有度抽取：`rollCardTier` / `inverseRankMultiplier` / `drawTierId` / `drawGifted` /
-  `drawTierCandidate` / `drawNamedCandidate` / `famousPackPool` / `drawFamousPack`（7600~7850）
-- 剧情保底（drama）：`DRAMA_WINDOWS` 起的整段（7917~8107）
-- 保底与开包：`pityWeights` / `urPityWeights` / `drawPityUR` / `drawFromPack` /
-  `drawPackRest` / `collectCard`（10753~10896）
+- 卡包定义与工具：`PACK_KINDS` / `packKind` / `packCards` / `packTiers`（7537~7650）
+- 稀有度抽取：`rollCardTier` / `inverseRankMultiplier` / `RANK_SOURCES` /
+  `famousPackPool` / `drawFamousPack` / `drawNamedCandidate` / `LONGEVITY_IDS` /
+  `drawTierId` / `drawGifted` / `drawTierCandidate`（7643~7849）
+- 剧情保底（drama）：`DRAMA_WINDOWS` ~ `advanceDrama`（7918~8107）
+- 存档键校验与保底读取：`validKey` / `readPity` / `readUrPity`（8111~8133）
+- 筛选包与开包：`filterAccepts` / `drawFiltered` / `pityWeights` / `urPityWeights` /
+  `drawPityUR` / `drawFromPack` / `collectCard` / `drawPackRest`（10753~10896）
+
+市场（货架）在 `game/market.py`，对应原版 11534~11600 与领取逻辑。
+
+公开 API（签名稳定，接入层 `game/api.py` 依赖它）
+--------------------------------------------
+```python
+draw_person(pack_key, save_state=None, rng=None) -> dict          # 下一张卡（person 字典）
+open_pack(pack_key, save_state=None, rng=None)  -> {'cards': [person…], 'state': save}
+owned_keys(save) -> set[str]                                      # 已收录的 'id:age'
+```
+
+`rng` 入参约定（`packs.py` / `market.py` 统一，见 `rng_sample`）
+--------------------------------------------------------------
+* 可传 `None`（模块默认 `random.Random()`）、`random.Random(seed)` / `SystemRandom()`、
+  任意无参取样函数（如 `packs.mulberry32(seed)`），或任何带可调用 `.random` 的对象；
+* 所有函数在入口处用 `rng_sample(rng)` 归一化成 `() -> float`，内部统一 `rng()`；
+  因此**传实例、传函数都能用**，不会被当成函数再调用（历史 bug：
+  `TypeError: 'Random' object is not callable`）。
 
 约定
 ----
@@ -268,19 +288,38 @@ def roll_birth_group(rng=None) -> int:
 # ---------------------------------------------------------------- 随机数
 
 
-def _rng(rng):
-    """统一取随机源，返回一个 `() -> float` 的取值函数。
+_DEFAULT_RNG = random.Random()
 
-    可以传：`None`（模块默认 RNG）、`random.Random(seed)`、或任何无参取值函数。
+
+def rng_sample(rng):
+    """把各种 `rng` 入参归一化成 `() -> float`（返回 `[0,1)` 的取值函数）。
+
+    接受（**全部公开函数的 rng 入参都用这个约定**）：
+
+    * `None` → 模块默认 `random.Random()`（进程内共用，等价原版 `Math.random`）；
+    * `random.Random(seed)` / `random.SystemRandom()` 等 `Random` 实例 → 取其 `.random`；
+    * 任意无参取值函数（如 `packs.mulberry32(seed)`、`lambda: ...`）→ 原样返回；
+    * 任何带可调用 `.random` 的对象 → 取其 `.random`。
+
+    其余情况（例如把 `random.Random` **类**本身、或 `int` 传进来）直接 `TypeError`，
+    避免"把实例当函数调用"这种错误一路飘到 `TypeError: 'Random' object is not callable`。
     """
     if rng is None:
-        rng = _DEFAULT_RNG
+        return _DEFAULT_RNG.random
+    if isinstance(rng, random.Random):          # 含 SystemRandom 等子类
+        return rng.random
+    if isinstance(rng, type):                   # 传了类（callable 但不是取样器）
+        raise TypeError(f'rng 需要 Random 实例或无参取样函数，不能传类 {rng!r}')
     if callable(rng):
         return rng
-    return rng.random
+    sample = getattr(rng, 'random', None)
+    if callable(sample):
+        return sample
+    raise TypeError(f'rng 需要 Random 实例或无参取样函数，收到 {type(rng)!r}')
 
 
-_DEFAULT_RNG = random.Random()
+# 内部沿用短名
+_rng = rng_sample
 
 
 def mulberry32(seed: int):
@@ -1138,8 +1177,13 @@ def draw_from_pack(key, save: dict | None = None, lv: int | None = None, rng=Non
                                   kind_key=str(key).split(':')[0]),
                     set(save['wishHistory'])),
                 'queue': list(state['queue'])}
-    recent_names = {identity.identity_of(int(str(item).split(':')[0]))['name']
-                    for item in save['keys'][-99:]}
+    # 原版：new Set(save.keys.slice(-99).map(key=>identityOf(Number(key.split(':')[0])).name))
+    recent_names = set()
+    for item in save['keys'][-99:]:
+        try:
+            recent_names.add(identity.identity_of(int(str(item).split(':')[0]))['name'])
+        except (TypeError, ValueError):
+            continue
     if not save.get('draws') and not save['keys']:
         # 新玩家的第一张卡永远是 N
         for _ in range(12):
@@ -1213,8 +1257,10 @@ def draw_pack_rest(first: dict, queue, pack_key, save: dict, rng=None) -> list:
 def draw_person(pack_key, save_state: dict | None = None, rng=None) -> dict:
     """开一包得到的下一张卡（person 字典）。
 
-    等价于原版 `createPending()` 的第一步：`drawFromPack` + `availableWish`，
-    只是不改动 `keys/wishHistory/drama`（记账请用 `open_pack`）。
+    等价于原版 `createPending()` 的第一步：只调 `drawFromPack`（内部已经把
+    愿望去重、剧情保底、重复跳过都做完了），不改动 `keys/wishHistory/drama`
+    ——需要记账请用 `open_pack`。想固定随机数就传 `rng`（如
+    `packs.mulberry32(seed)` 或 `random.Random(seed)`）。
     """
     rng = _rng(rng)
     save = normalize_save(save_state, rng)

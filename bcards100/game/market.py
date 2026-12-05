@@ -23,8 +23,9 @@ claim_gold(save, now_ms) -> dict
 from __future__ import annotations
 
 import random
+import time
 
-from . import packs, rng as rngmod
+from . import data, packs, rng as rngmod
 
 # ---------------------------------------------------------------- 货架常量（原版同名）
 
@@ -37,14 +38,20 @@ BASE_GIFT_N = 5                                 # 一次领 5 个
 BASE_CD = 5 * 60 * 1000                         # 5 分钟冷却
 MARKET_FREE = 'goldFamous:1'                    # 里程碑免费包
 
-DEFAULT_RNG = random.Random()
+DEFAULT_RNG = packs._DEFAULT_RNG      # 与 packs 共用同一个默认随机源
 
 
 def _rng(rng):
-    """统一取随机源（同 packs._rng：None / random.Random / 无参函数都行）。"""
-    if rng is None:
-        return DEFAULT_RNG.random
-    return rng if callable(rng) else rng.random
+    """统一取随机源：直接用 `packs.rng_sample`（与抽卡模块同一套入参约定）。
+
+    接受 `None` / `random.Random` 实例 / 任意无参取样函数。
+    """
+    return packs.rng_sample(rng)
+
+
+def _now(now_ms: int | None) -> int:
+    """时间入参：显式毫秒时间戳优先；`None` 用当前时间（等价原版 `Date.now()`）。"""
+    return int(time.time() * 1000) if now_ms is None else int(now_ms)
 
 
 def shelf_slot(now: int) -> int:
@@ -57,9 +64,19 @@ def slot_key(now: int) -> str:
     return '15m#' + str(shelf_slot(now))
 
 
+_SHELF_KINDS: dict = {}
+
+
 def shelf_kinds(shelf: str) -> list:
-    """原版 `shelfKinds(shelf)`：这一档货架上有哪些卡包（按 PACK_KINDS 的顺序）。"""
-    return [key for key, kind in packs.data.PACK_KINDS.items() if kind.get('shelf') == shelf]
+    """原版 `shelfKinds(shelf)`：这一档货架上有哪些卡包（按 PACK_KINDS 的顺序）。
+
+    PACK_KINDS 是静态数据，这里按档位缓存一次（结果与每次现算完全一致）。
+    """
+    keys = _SHELF_KINDS.get(shelf)
+    if keys is None:
+        keys = [key for key, kind in data.PACK_KINDS.items() if kind.get('shelf') == shelf]
+        _SHELF_KINDS[shelf] = keys
+    return keys
 
 
 def shelf_of(key) -> str:
@@ -111,11 +128,12 @@ def _market_of(save: dict) -> dict:
     return market
 
 
-def market_state(save: dict, now_ms: int, rng=None) -> dict:
+def market_state(save: dict, now_ms: int | None = None, rng=None) -> dict:
     """原版 `marketState(now)`：当前货架状态（必要时现场刷新一次）。
 
     与原版一致：跨 slot 或报价数量不对时会 `restock`，并**原地写回** `save`。
     """
+    now_ms = _now(now_ms)
     market = _market_of(save)
     slot = slot_key(now_ms)
     if market.get('slot') != slot or len(market.get('offers') or []) != 6:
@@ -170,13 +188,13 @@ def gold_taken(save: dict, market: dict | None = None) -> bool:
     return _level_of(save) < gold_need(market)
 
 
-def base_left(save: dict, now_ms: int, market: dict | None = None) -> int:
+def base_left(save: dict, now_ms: int | None = None, market: dict | None = None) -> int:
     """原版 `baseLeft(m)`：基础包还有多久能领（毫秒，0 = 现在就能领）。"""
     market = _market_of(save) if market is None else market
-    return max(0, (market.get('baseAt') or 0) + BASE_CD - now_ms)
+    return max(0, (market.get('baseAt') or 0) + BASE_CD - _now(now_ms))
 
 
-def free_count(save: dict, now_ms: int) -> int:
+def free_count(save: dict, now_ms: int | None = None) -> int:
     """原版 `updateMarketDot()` 里的角标数：现在能免费领几个。"""
     market = market_state(save, now_ms)
     free = (0 if gold_taken(save, market) else 1) + (0 if base_left(save, now_ms, market) else 1)
@@ -190,12 +208,13 @@ def _add_pack(save: dict, key: str, count: int = 1) -> None:
     pack_count[key] = (pack_count.get(key) or 0) + count
 
 
-def claim_offer(save: dict, index: int, now_ms: int, rng=None) -> dict:
+def claim_offer(save: dict, index: int, now_ms: int | None = None, rng=None) -> dict:
     """领取货架上的第 `index` 个报价。
 
     返回 `{'ok', 'reason', 'key', 'state'}`；成功时 `key` 是领到的卡包
     （如 `'base:5'`），卡包已经加进 `save['packs']`。
     """
+    now_ms = _now(now_ms)
     market = market_state(save, now_ms, rng)
     if not isinstance(index, int) or isinstance(index, bool) or not 0 <= index < len(market['offers']):
         return {'ok': False, 'reason': 'bad-index', 'key': None, 'state': market}
@@ -213,8 +232,9 @@ def claim_offer(save: dict, index: int, now_ms: int, rng=None) -> dict:
     return {'ok': True, 'reason': None, 'key': key, 'state': market}
 
 
-def claim_base(save: dict, now_ms: int, rng=None) -> dict:
+def claim_base(save: dict, now_ms: int | None = None, rng=None) -> dict:
     """领取基础包（5 分钟冷却，一次 5 张）。"""
+    now_ms = _now(now_ms)
     market = market_state(save, now_ms, rng)
     if base_left(save, now_ms, market):
         return {'ok': False, 'reason': 'cooldown', 'key': BASE_GIFT, 'state': market}
@@ -223,8 +243,9 @@ def claim_base(save: dict, now_ms: int, rng=None) -> dict:
     return {'ok': True, 'reason': None, 'key': BASE_GIFT, 'state': market}
 
 
-def claim_gold(save: dict, now_ms: int, rng=None) -> dict:
+def claim_gold(save: dict, now_ms: int | None = None, rng=None) -> dict:
     """领取等级里程碑的免费黄金名人包。"""
+    now_ms = _now(now_ms)
     market = market_state(save, now_ms, rng)
     if gold_taken(save, market):
         return {'ok': False, 'reason': 'level', 'key': MARKET_FREE, 'state': market}
