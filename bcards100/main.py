@@ -35,6 +35,17 @@ __plugin_meta__ = {
 #: 框架在导入插件前注入的上下文（框架外运行为 None，见 runtime.ctx()）
 ctx = plugin_context.ctx
 
+# ---- 热重载修复：清掉本插件自己的子模块缓存 ----------------------------------
+# 框架热重载时只按 `plugins.<插件名>.` 前缀清理 sys.modules。若目录曾经改名
+# （或上次加载中途失败），我们的 handlers 子模块会残留在 sys.modules 里，
+# 于是 `from . import handlers` 直接命中缓存、**不会重新执行 @handler 装饰器**，
+# 结果就是"插件加载成功但 0 个处理器、指令毫无反应且不报错"。
+# 这里主动清掉自身子模块，保证每次 reload 都重新注册。
+import sys as _sys  # noqa: E402
+
+for _name in [m for m in list(_sys.modules) if m.startswith(__name__ + '.')]:
+    del _sys.modules[_name]
+
 # ---- 显式导入处理器（框架只执行入口文件，子模块必须在这里导入）----
 try:
     from . import handlers  # noqa: E402,F401  （包内 __init__ 统一注册所有 handler）
