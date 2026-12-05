@@ -23,6 +23,10 @@ async def cmd_gift(event, match):
     await _cmd().act_gift(event, match.group(1) if match else None)
 
 
+#: 图片消息 → 礼物码（原版"从相册导入"的等价能力）在 :mod:`handlers.image` 里，
+#: 解出码之后同样走上面的 ``act_gift``，保证两条入口只有一套领取逻辑。
+
+
 @handler(r'^/?(?:分享|分享卡|share)(?:\s+(\S+))?$', name='分享', desc='生成分享卡')
 @_cmd().guard
 async def cmd_share(event, match):

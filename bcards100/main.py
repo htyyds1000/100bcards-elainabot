@@ -177,3 +177,36 @@ try:
     web.register()
 except Exception:  # 框架外导入（单测、dev 工具）也不应该失败
     runtime.log.exception('Web 预览页注册失败（导入期）')
+
+def _dedupe_pending():
+    """同一进程内多次导入 main.py 时，避免 handler/hook 重复注册。
+
+    框架每次加载前会清空 `_pending_*`，所以正常路径不会重复；但测试或手动
+    import 时可能在一次清空窗口之外又导入一次，导致同名处理器出现两份
+    （表现为"取到旧批 handler、写进另一个 store"）。这里按 name+pattern 去重，
+    并去掉重复的 on_load/on_unload/interceptor。
+    """
+    try:
+        from core.plugin import decorators as _d
+    except Exception:
+        return
+    for attr, key_of in (
+        ('_pending_handlers', lambda it: (it['name'], it['pattern'])),
+        ('_pending_on_load', lambda it: id(it[0])),
+        ('_pending_on_unload', lambda it: id(it[0])),
+        ('_pending_interceptors', lambda it: (getattr(it[0], '__name__', ''),)),
+    ):
+        items = getattr(_d, attr, None)
+        if not items:
+            continue
+        seen, kept = set(), []
+        for item in items:
+            key = key_of(item)
+            if key in seen:
+                continue
+            seen.add(key)
+            kept.append(item)
+        items[:] = kept
+
+
+_dedupe_pending()

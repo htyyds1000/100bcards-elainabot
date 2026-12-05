@@ -52,6 +52,7 @@ CHIP = [
 INK = '#221b25'
 MUTED = (34, 27, 37, 166)
 BRONZE = '#96672c'          # 原版 --bronze
+FAVORITE_INK = (214, 61, 96, 235)  # 收藏夹 ♥ 的暖红色
 WISH_INK = '#3c3140'      # 原版 .wish 正文色
 TRACK = (34, 27, 37, 31)  # 原版 .life-line 轨道 #221b251f
 PAPER = ['#fbf6ea', '#f1e7d3']
@@ -261,8 +262,13 @@ def _radar(img, box, attributes, k: float):
 
 
 def render(person: dict, scene_pixels: bytes, width: int = DEFAULT_W,
-           show_collect_index: bool = True, show_level: bool = False) -> Image.Image:
-    """渲染一张卡牌面板。`scene_pixels` 为 84×44 RGBA 字节串。"""
+           show_collect_index: bool = True, show_level: bool = False,
+           favorite: bool = False) -> Image.Image:
+    """渲染一张卡牌面板。`scene_pixels` 为 84×44 RGBA 字节串。
+
+    ``favorite=True`` 时在右下角的收藏序号旁画一个 ♥（收藏夹标记）；
+    ``person['pastLife']`` 有值时在底部左侧画一行「前世:xxx」。
+    """
     w = width
     h = w * 2
     k = w / BASE_W                     # 相对设计基准的放大倍数
@@ -476,7 +482,8 @@ def render(person: dict, scene_pixels: bytes, width: int = DEFAULT_W,
     if not tags:
         _text(img, (cx0, cy), '无', int(body_size * 0.95), MUTED)
     else:
-        limit_bottom = ry1 - 3 * cqi
+        # 底部留给「前世 / 收藏序号」那一行，标签不许压上去
+        limit_bottom = ry1 - 3 * cqi - (small_size * 1.5 if person.get('pastLife') else 0)
         size = float(tag_size)
         rows = None
         while size > 6.0:
@@ -488,11 +495,36 @@ def render(person: dict, scene_pixels: bytes, width: int = DEFAULT_W,
         for item in rows:
             item['y'] = cy + item['row'] * size * 2.1
         _paint_tags(img, rows, size, cqi)
-    # 收藏序号：卡片右下角
+    # 底部一行：右边「♥ + 收藏序号」，左边「前世：xxx」（都不压既有信息）
+    foot_size = max(1, int(small_size * 1.15))
+    foot_y = ry1 - 3.4 * cqi
     collect_index = person.get('collectIndex')
+    index_text = ''
     if show_collect_index and collect_index:
-        _text(img, (rx1 - 4 * cqi, ry1 - 3.4 * cqi), f'#{int(collect_index):04d}',
-              max(1, int(small_size * 1.15)), MUTED, anchor='ra', tracking=0.06 * small_size)
+        try:
+            index_text = f'#{int(collect_index):04d}'
+        except (TypeError, ValueError):
+            index_text = ''
+    if favorite:
+        index_text = f'♥{index_text}' if index_text else '♥'
+    if index_text:
+        _text(img, (rx1 - 4 * cqi, foot_y), index_text, foot_size,
+              FAVORITE_INK if favorite else MUTED, anchor='ra',
+              tracking=0.06 * small_size)
+    past_life = person.get('pastLife')
+    if past_life:
+        left = rx0 + 4 * cqi
+        tail = (measure(font(foot_size, 'bold'), index_text, 0.06 * small_size)
+                + 2.6 * cqi) if index_text else 0
+        room = max(0.0, (rx1 - 4 * cqi - tail) - left)
+        label = f'前世:{past_life}'
+        while label and measure(font(foot_size, 'bold'), label) > room:
+            label = label[:-1]
+        if label and label != f'前世:{past_life}':
+            label = label[:-1] + '…' if len(label) > 1 else ''
+        if label:
+            _text(img, (left, foot_y), label, foot_size, BRONZE, anchor='la',
+                  tracking=0.04 * foot_size)
 
     return img.convert('RGB')
 

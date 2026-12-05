@@ -303,6 +303,7 @@ def _clamp_width(width, default: int) -> int:
 
 def render_card_png(person: dict, width: int | None = None, *, collect_index=None,
                     show_collect_index: bool | None = None, show_level: bool | None = None,
+                    favorite: bool | None = None, past_life: str | None = None,
                     use_cache: bool = True) -> bytes:
     """渲染一张卡面 PNG（卡纸 + 像素头像 + 六维雷达 + 天赋）。
 
@@ -311,6 +312,10 @@ def render_card_png(person: dict, width: int | None = None, *, collect_index=Non
     person : ``game.identity.snapshot()`` 产出的卡数据（必须有 id/age）
     width  : 输出宽度，默认取配置 ``render.card_width``
     collect_index : 收藏序号，渲染前注入 ``person['collectIndex']``
+    favorite : 是否已收藏（在右下角 ``#序号`` 旁画一个 ♥）；传 ``None`` 时看
+               ``person['favorite']``（``game.collection.decorate`` 会带上）
+    past_life : 前世名字（底部左侧画「前世：xxx」）；传 ``None`` 时看
+                ``person['pastLife']``
     use_cache : 是否使用两级缓存（Web 预览调试可关掉）
 
     返回 PNG 字节。纯同步函数，调用方请用 ``asyncio.to_thread``。
@@ -320,15 +325,25 @@ def render_card_png(person: dict, width: int | None = None, *, collect_index=Non
     index = None if collect_index is None else int(collect_index)
     show_ci = current['show_collect_index'] if show_collect_index is None else bool(show_collect_index)
     show_lv = current['show_level'] if show_level is None else bool(show_level)
+    liked = bool(person.get('favorite')) if favorite is None else bool(favorite)
+    life = person.get('pastLife') if past_life is None else past_life
+    life = str(life or '')[:20]
     patched = _with_collect_index(person, index)
+    if liked:
+        patched = {**patched, 'favorite': True}
+    if life:
+        patched = {**patched, 'pastLife': life}
+    # 缓存键要带上显示名：同名之缘会把卡面名字改掉，只按 id:age 缓存会拿到旧卡面
     key = (
         f"card:{person_key(patched)}:{out_width}:{'-' if index is None else index}"
-        f":ci{int(show_ci)}:lv{int(show_lv)}"
+        f":ci{int(show_ci)}:lv{int(show_lv)}:fav{int(liked)}:pl{life}"
+        f":nm{str(patched.get('name') or '')[:20]}"
     )
 
     def build() -> bytes:
         pixels = scene_of(patched)
-        image = card_image.render(patched, pixels, out_width, show_ci, show_lv)
+        image = card_image.render(patched, pixels, out_width, show_ci, show_lv,
+                                  favorite=liked)
         return _png_bytes(image)
 
     if not use_cache:
@@ -344,7 +359,8 @@ def render_share_png(person: dict, code: str | None = None,
     传了 ``width`` 会等比缩放输出（原版固定 600，一般不用）。
     """
     current = settings()
-    key = f"share:{person_key(person)}:{code or '-'}"
+    key = (f"share:{person_key(person)}:{code or '-'}"
+           f":nm{str(person.get('name') or '')[:20]}")
 
     def build() -> bytes:
         bit_list = bits
@@ -721,19 +737,27 @@ def render_tiles_png(title: str, tiles, *, width: int | None = None, cols: int =
 
 def render_binder_png(entries, *, width: int | None = None, cols: int = 4,
                       title: str = '我的图鉴', footer: str | None = None) -> bytes:
-    """图鉴网格：``entries`` 为 ``[{'person': ..., 'collectIndex': n}]`` 或 person 列表。"""
+    """图鉴网格：``entries`` 为 ``[{'person': ..., 'collectIndex': n}]`` 或 person 列表。
+
+    已收藏的卡在右下角角标前加一个 ``◆``（提示图字体没有 ♥/★ 字形，会被清理掉）。
+    """
     tiles = []
     for index, entry in enumerate(entries or []):
         person = entry.get('person') if isinstance(entry, dict) and 'person' in entry else entry
         if not isinstance(person, dict):
             continue
         collect_index = entry.get('collectIndex') if isinstance(entry, dict) else None
+        if collect_index is None:
+            collect_index = person.get('collectIndex')
         tier = int(person.get('tier') or 0)
+        note = f"#{collect_index}" if collect_index else ''
+        if person.get('favorite'):
+            note = f'◆{note}'
         tiles.append({
             'person': person,
             'title': person.get('name') or '',
             'sub': f"{card_image.RARITY_KEYS[tier]} · {person.get('score', 0)}",
-            'note': f"#{collect_index}" if collect_index else '',
+            'note': note,
             'tier': tier,
         })
     return render_tiles_png(title, tiles, width=width, cols=cols, footer=footer)

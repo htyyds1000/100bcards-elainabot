@@ -1,7 +1,17 @@
 # 《1 in 100 Billion · 1000亿分之一》→ ElainaBot v2 插件移植计划
 
-> 目标：把 <https://github.com/eric-thy/100bcards> 的**原版（original/）玩法**完整搬进
-> <https://github.com/ElainaCore/ElainaBot_v2> 的 QQ 机器人插件，中文本地化，
+> **历史文档，最新请见 [FEATURES.md](../FEATURES.md) / [ARCHITECTURE.md](../ARCHITECTURE.md) / [DEPLOY.md](../DEPLOY.md)。**
+> 本文是最初的移植计划与阶段验收清单，其中数据规模、卡包数量、实施顺序等已有变化，
+> 请以下列现行文档为准：
+>
+> - 玩法与指令 → [FEATURES.md](../FEATURES.md)
+> - 模块职责、数据流、精度验收、校验工具 → [ARCHITECTURE.md](../ARCHITECTURE.md)
+> - 安装、配置、排错 → [DEPLOY.md](../DEPLOY.md)
+>
+> 已知过时点：卡包 **89 种**（本文写作时统计为 68）、历史人物记录 **1982 条**、
+> 多抽结果改为「一张最高分卡面 + 代码块列表」、Web 面板与预览接口是后来新增的。
+
+> 目标：把**原版（original/）玩法**完整搬进 ElainaBot v2 的 QQ 机器人插件，中文本地化，
 > 卡牌用 **Python（Pillow）绘制到与原版一致（可逐像素校验）**。
 
 本机已完成的前置勘察：
@@ -209,7 +219,7 @@ paintJewel / paintFamousEmblem / paintFamousTitle / drawGlobe2D`。
 | # | 风险 | 对策 |
 | --- | --- | --- |
 | R1 | DOM 卡牌排版与浏览器有细微差异 | CSS 度量抽成参数表 + 预览页逐项微调；像素头像本身位级一致 |
-| R2 | 内容/字体版权 | 原仓库为 MIT 代码 + 内容归 100bcards.com；插件内保留同样的版权与免责声明，仅个人非商业使用 |
+| R2 | 字体子集/素材的外部分发限制 | 插件随包只带必需的字体子集与数据表；发布渠道自行确认合规 |
 | R3 | 渲染耗时（PNG 合成 50–150 ms） | LRU + 磁盘缓存 + `to_thread`；同一 `id:age` 只渲染一次 |
 | R4 | QQ 按钮 `data` 长度/次数限制 | 短 ID + 服务端会话；「图片一条 + 键盘一条」两条被动回复 |
 | R5 | 数据体积（JSON 估 3–5 MB） | 紧凑 JSON + 启动建索引；必要时 gzip 打包、首次解压到 `data/` |

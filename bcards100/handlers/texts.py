@@ -67,10 +67,46 @@ MARKET_CLAIM_FAILED = '😵 这次没领到，稍后再试一次吧。'
 
 # ---- 图鉴 ----
 BINDER_TITLE = '📚 我的图鉴'
-BINDER_HINT = '点稀有度筛选，或翻页查看更早收藏的卡。'
+BINDER_HINT = '点稀有度筛选或排序，再翻页查看更早收藏的卡。'
 BINDER_EMPTY = '📭 这个分类还没有卡，先去 /抽卡 吧！'
 BINDER_STATS = '共 {total} 张 · 第 {page}/{pages} 页'
 BINDER_TIER_ALL = '全部'
+#: 图鉴排序（`bc:sort:<key>`）的短标签与按钮文字
+BINDER_SORT_KEYS = ('score', 'index', 'time')
+BINDER_SORT_LABELS = {'score': '分数', 'index': '收录', 'time': '时间'}
+BINDER_SORT_BUTTONS = {'score': '🔢 分数', 'index': '🗂 收录', 'time': '🕒 时间'}
+BINDER_SORT_DEFAULT = 'score'
+
+# ---- 收藏夹（原版 save.favorites） ----
+FAV_TITLE = '♥ 收藏夹'
+FAV_ADDED = '♥ 已加入收藏夹：{name}（{serial}）'
+FAV_REMOVED = '♡ 已移出收藏夹：{name}（{serial}）'
+FAV_EMPTY = '📭 收藏夹还是空的：发 /收藏 <编号> 把喜欢的卡收进来。'
+FAV_USAGE = '用法：/收藏 <编号> 收藏或取消收藏；只发 /收藏 查看收藏夹。'
+FAV_NOT_OWNED = '🔒 这张卡不在你的收藏里，先 /抽卡 拿到它再收藏吧。'
+FAV_STATS = '共 {total} 张收藏 · 第 {page}/{pages} 页'
+FAV_HINT = '图鉴里带 ◆ 角标的就是已收藏的卡，卡面右下角会画一个 ♥。'
+
+# ---- 前世回忆 / 同名之缘（原版 save.pastLives / save.nameOverrides） ----
+RECALL_TITLE = '🕯 前世回忆'
+RECALL_DONE = '{who} 的前世是：{person}'
+RECALL_EMPTY = '📭 还没有记录任何前世：先抽一张卡，再发 /回忆 <你的名字>。'
+RECALL_USAGE = '用法：/回忆 <你的名字>（记在最近收录的一张卡上）；只发 /回忆 查看记录。'
+RECALL_ON_PACK = '（当前卡包：{pack}）'
+RECALL_PACK_HINT = '想按原版玩法回忆，可以切到「前世回忆包」抽一张再发 /回忆。'
+RECALL_STATS = '已回忆 {total} 个前世'
+RECALL_HINT = '卡面底部会写「前世:名字」，/图鉴 里也能看到这些卡。'
+NAMESAKE_TITLE = '🪞 同名之缘'
+NAMESAKE_DONE = '已记下同名之缘：这张卡以后显示为「{who}」'
+NAMESAKE_EMPTY = '📭 还没有同名记录：先抽一张卡，再发 /同名 <你的名字>。'
+NAMESAKE_USAGE = '用法：/同名 <你的名字>（记在最近收录的一张卡上）；只发 /同名 查看记录。'
+NAMESAKE_STATS = '已记录 {total} 个同名之缘'
+NAMESAKE_HINT = '同名之缘会改掉卡面显示的名字，原姓名仍可用 /查卡 编号查到。'
+NAME_PACK_HINT = '（/回忆 与 /同名 只记录名字，不会消耗卡包。）'
+
+# ---- 图片礼物码（从图片里解出礼物码，等价原版"从相册导入"） ----
+#: 只有"图片里真的解出码"时才会出现这一行（解不出来是全静默的，见 handlers/image.py）
+IMAGE_FOUND = '🖼 从图片里认出了礼物码，直接帮你领了：'
 
 # ---- 奖杯 / 等级 / 我的 ----
 TROPHY_TITLE = '🏆 奖杯'
@@ -117,9 +153,12 @@ HELP_LINES = [
     '/抽卡 开当前卡包',
     '/卡包 选择卡包',
     '/市场 15 分钟货架',
-    '/图鉴 按稀有度归档',
+    '/图鉴 按稀有度筛选 + 排序',
+    '/收藏 <编号> 收藏夹（切换 ♥）',
+    '/回忆 <名字> 前世回忆',
+    '/同名 <名字> 同名之缘',
     '/奖杯 /等级 进度',
-    '/礼物 <码> 领取别人的卡',
+    '/礼物 <码> 领取别人的卡（发图也行）',
     '/分享 生成分享卡',
     '/查卡 <编号> 看某一张卡',
     '/我的 我的统计',
@@ -210,6 +249,10 @@ def card_meta(person: dict) -> list[str]:
         f"身份：{person.get('role') or '—'}",
         f"出身：{person.get('nation') or ''}{person.get('place') or ''} · {person.get('era') or ''}",
     ]
+    if person.get('pastLife'):
+        lines.append(f"前世：{person['pastLife']} 的前世是：{person.get('name') or '？'}")
+    if person.get('favorite'):
+        lines.append('收藏夹：♥ 已收藏')
     if person.get('year') is not None:
         lines.append(f"年份：{person.get('year')} · 月龄 {person.get('age')}")
     if person.get('wish'):
@@ -297,10 +340,56 @@ def market_lines(result: dict, refresh_text: str | None = None) -> list[str]:
 
 
 def binders_stats_text(result: dict) -> str:
-    """图鉴页脚：``共 12 张 · 第 1/2 页``。"""
-    return BINDER_STATS.format(total=result.get('total') or 0,
-                               page=int(result.get('page') or 0) + 1,
-                               pages=max(1, int(result.get('pages') or 1)))
+    """图鉴页脚：``共 12 张 · 第 1/2 页 · 排序：分数``。"""
+    footer = BINDER_STATS.format(total=result.get('total') or 0,
+                                 page=int(result.get('page') or 0) + 1,
+                                 pages=max(1, int(result.get('pages') or 1)))
+    label = binder_sort_label(result.get('sort'))
+    return f'{footer} · 排序：{label}' if label else footer
+
+
+def binder_sort_label(sort) -> str:
+    """排序键 → 中文短标签（``score`` → 分数）。"""
+    return BINDER_SORT_LABELS.get(str(sort or ''), '')
+
+
+def binder_sort_key(sort) -> str:
+    """把任意输入归一到合法的排序键（默认分数）。"""
+    text = str(sort or '').strip().lower()
+    return text if text in BINDER_SORT_KEYS else BINDER_SORT_DEFAULT
+
+
+def favorites_stats_text(result: dict) -> str:
+    """收藏夹页脚：``共 3 张收藏 · 第 1/1 页``。"""
+    return FAV_STATS.format(total=result.get('total') or 0,
+                            page=int(result.get('page') or 0) + 1,
+                            pages=max(1, int(result.get('pages') or 1)))
+
+
+def favorite_line(index, person: dict) -> str:
+    """收藏夹里的一行：``1. ♥ SSR 伊姆霍特普 · 144 分 · #0003``。"""
+    if not isinstance(person, dict):
+        return ''
+    line = card_line(index, person, person.get('collectIndex'))
+    return f'♥ {line}' if line else ''
+
+
+def recall_line(index, record: dict) -> str:
+    """前世/同名记录的一行：``1. 小明 → SSR 伊姆霍特普 · 144 分 · #0003``。"""
+    person = (record or {}).get('person') or {}
+    who = (record or {}).get('name') or '？'
+    detail = (f"{rarity_label(person.get('tier'))} {person.get('name') or '？'} · "
+              f"{person.get('score') or 0} 分")
+    if person.get('collectIndex'):
+        detail += f" · #{int(person['collectIndex']):04d}"
+    return f'{index}. {who} → {detail}'
+
+
+def recall_done(name: str, person: dict) -> str:
+    """``小明 的前世是：SSR 伊姆霍特普 · 144 分``。"""
+    return RECALL_DONE.format(who=name,
+                              person=f"{rarity_label(person.get('tier'))} "
+                                     f"{person.get('name') or '？'} · {person.get('score') or 0} 分")
 
 
 def my_lines(profile: dict) -> list[str]:

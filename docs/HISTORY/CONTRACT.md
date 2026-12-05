@@ -1,5 +1,17 @@
 # 移植契约（Python ↔ 原版 JS）
 
+> **历史文档，最新请见 [FEATURES.md](../FEATURES.md) / [ARCHITECTURE.md](../ARCHITECTURE.md) / [DEPLOY.md](../DEPLOY.md)。**
+> 本文是移植期约定，人物/存档契约（§2）与编码约定（§4）**仍然有效**，但下列三处已与本仓库现状不符：
+>
+> 1. **路径**：文中 `/home/dsh/100cards/analysis/game_original.js`、`/home/dsh/100cards/dev/tools/`
+>    是开发机上的绝对路径。仓库里对应的校验脚本在 **`tools/`**（`ref_harness.mjs` 顶部的 `SRC`
+>    常量需指向你本机的原版 `game_original.js`）。
+> 2. **浮点约定**（§4 第 4 条）：文中「`Math.log/exp` 用 `math.log/math.exp`」已被推翻。
+>    浏览器走的是 V8 的 fdlibm 版本，与 glibc 会差 1~2 ULP，因此 `game/attributes.py` 与
+>    `game/level.py` 各自搬了一份 V8 版 `fd_exp/fd_log/fd_log10/fd_pow`，现在才是 0 ULP 一致。
+> 3. **模块状态**（§1、§3）：当时「未完成」的模块全部已落地并通过验收，分工表只记录了并行开发期
+>    的负责人，不再是维护边界；现行职责表见 [ARCHITECTURE.md](../ARCHITECTURE.md)。
+
 所有 Python 模块都在 `plugins/bcards100/` 下。**原版源码**：`/home/dsh/100cards/analysis/game_original.js`
 （已从 `original/index.html` 抽出，行号可直接用 `sed -n 'A,Bp'` 读）。
 **数据**：`plugins/bcards100/packdata/*.json`（从原版 JS 运行时导出，已是最终结构）。
@@ -83,8 +95,10 @@ printf '%s\n' '{"cmd":"snapshot","args":[1,240]}' '{"cmd":"scene","args":[1,240]
 
 - 只依赖标准库（渲染层可用 Pillow）。不 print 调试信息，用 `logging` 或测试断言。
 - 中文注释，函数名 `snake_case`，保留原版字段名（camelCase）在字典里。
-- 数值一致性优先：**不要"优化"公式**，`Math.log/exp` 用 `math.log/math.exp`，
-  `Math.imul/>>>/|0` 用 `game.rng` 里的工具，`BigInt` 用 Python 原生 int。
+- 数值一致性优先：**不要"优化"公式**，`Math.imul/>>>/|0` 用 `game.rng` 里的工具，
+  `BigInt` 用 Python 原生 int。
+  ~~`Math.log/exp` 用 `math.log/math.exp`~~ → **已推翻**：必须用 `game/attributes.py` 里的
+  `fd_exp/fd_log/fd_log10/fd_pow`（V8 fdlibm 移植），`game/level.py` 同理，否则会差 1~2 ULP。
 - 与原版逐字一致：随机调用**顺序和次数**必须相同（多一次 `rng()` 就全错）。
 - 每个模块自带 `tests/test_<模块>.py`（pytest，可用 `python -m pytest` 跑）。
 

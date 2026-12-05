@@ -19,6 +19,9 @@ from .wishes import apply_wish
 RARITY_KEYS = [r['key'] for r in data.RARITIES]
 TROPHY_ERAS = [-1000, 500, 1500, 1900]
 
+#: 名字类字段（前世 / 同名）的名字长度上限，与原版 `slice(0,20)` 一致
+NAME_LIMIT = 20
+
 
 def save_keys(save: dict) -> list[str]:
     """存档里的卡列表（原版 `keys`，去重保序）。"""
@@ -73,7 +76,7 @@ def person_of(key: str, save: dict | None = None) -> dict | None:
 
 def _entries(save: dict, tier=None):
     indexes = collect_indexes(save)
-    favorites = set((save or {}).get('favorites') or [])
+    favorite_keys = set(favorite_keys_of(save))
     entries = []
     for key in save_keys(save):
         person = person_of(key, save)
@@ -82,7 +85,10 @@ def _entries(save: dict, tier=None):
         if tier is not None and int(person.get('tier') or 0) != int(tier):
             continue
         person['collectIndex'] = indexes.get(key)
-        person['favorite'] = key in favorites
+        person['favorite'] = key in favorite_keys
+        past_life = past_life_of(save, key)
+        if past_life:
+            person['pastLife'] = past_life
         entries.append(person)
     return entries
 
@@ -224,3 +230,172 @@ def find_card(save: dict, text: str) -> dict | None:
 
 def is_collected(save: dict, person: dict) -> bool:
     return person_key(person) in set(save_keys(save))
+
+
+# ---------------------------------------------------------------------------
+# 收藏夹（原版 `save.favorites`：一个 `id:age` 列表，点击卡面 ♥ 切换）
+# ---------------------------------------------------------------------------
+
+
+def favorite_keys_of(save: dict) -> list[str]:
+    """收藏夹里的卡键（去重、只留还在收藏里的卡，保持原顺序）。"""
+    present = set(save_keys(save))
+    raw = (save or {}).get('favorites')
+    if not isinstance(raw, (list, tuple)):
+        return []
+    seen, out = set(), []
+    for key in raw:
+        if isinstance(key, str) and key in present and key not in seen:
+            seen.add(key)
+            out.append(key)
+    return out
+
+
+def is_favorite(save: dict, key: str) -> bool:
+    """这张卡是否已收藏。"""
+    return bool(key) and key in set(favorite_keys_of(save))
+
+
+def toggle_favorite(save: dict, key: str) -> bool:
+    """切换收藏状态，返回**切换后**是否已收藏。
+
+    与网页版一致（`toggleFav`）：在列表里就删掉，不在就追加到末尾。
+    ``key`` 不在收藏（``save['keys']``）里时什么也不做、返回 ``False`` ——
+    调用方应先确认这张卡是不是自己的（见 :func:`save_keys`）。
+    """
+    if not isinstance(key, str) or key not in set(save_keys(save)):
+        return False
+    favs = favorite_keys_of(save)
+    if key in favs:
+        favs = [item for item in favs if item != key]
+        state = False
+    else:
+        favs.append(key)
+        state = True
+    if isinstance(save, dict):
+        save['favorites'] = favs
+    return state
+
+
+def favorites(save: dict) -> list[dict]:
+    """收藏夹里的卡（person 列表，按收藏序号升序，每张带 ``favorite=True``）。"""
+    indexes = collect_indexes(save)
+    out = []
+    for key in sorted(favorite_keys_of(save),
+                      key=lambda item: (indexes.get(item) or 10 ** 9, item)):
+        person = person_of(key, save)
+        if not person:
+            continue
+        person['favorite'] = True
+        out.append(person)
+    return out
+
+
+# ---------------------------------------------------------------------------
+# 前世回忆 / 同名之缘（原版 `save.pastLives` / `save.nameOverrides`）
+#
+# 原版口径（源码 11201~11202 行）：在「前世回忆包」撕包时把玩家输入的名字
+# 写进 `pastLives[卡键]`，在「同名之缘包」撕包时写进 `nameOverrides[卡键]`
+# （同时把卡面显示名换成这个名字）。卡面/卡册只在中文下显示
+# `save.pastLives[卡键] + '的前世是：'`。
+# 移植版没有"输入名字才能撕包"的弹窗，改成用 `/回忆 <名字>`、`/同名 <名字>`
+# 两条指令给"最近收录的一张卡"补记（详见 docs/FEATURES.md 的差异说明）。
+# ---------------------------------------------------------------------------
+
+
+def _named_table(save: dict, table: str) -> dict[str, str]:
+    """读一张"卡键 → 名字"表（只留还在收藏里的卡，名字截 20 字）。"""
+    raw = (save or {}).get(table)
+    if not isinstance(raw, dict):
+        return {}
+    present = set(save_keys(save))
+    out = {}
+    for key, name in raw.items():
+        if key in present and isinstance(name, str) and name.strip():
+            out[key] = name.strip()[:NAME_LIMIT]
+    return out
+
+
+def clean_name(name) -> str:
+    """名字规范化：去首尾空白、截 20 字（原版输入框 ``maxlength=20``）。"""
+    return str(name or '').strip()[:NAME_LIMIT]
+
+
+def past_life_of(save: dict, key: str) -> str | None:
+    """这张卡记录的前世名字（没有返回 ``None``）。"""
+    return _named_table(save, 'pastLives').get(key)
+
+
+def record_past_life(save: dict, key: str, name) -> str | None:
+    """给一张卡记"前世"（``save.pastLives[卡键] = 名字``），返回写入的名字。"""
+    name = clean_name(name)
+    if not name or key not in set(save_keys(save)):
+        return None
+    table = save.get('pastLives')
+    if not isinstance(table, dict):
+        table = save['pastLives'] = {}
+    table[key] = name
+    return name
+
+
+def past_lives(save: dict) -> list[dict]:
+    """全部"前世"记录：``[{'key','name','person'}]``，按收藏序号升序。"""
+    return _named_records(save, 'pastLives')
+
+
+def name_of(save: dict, key: str) -> str | None:
+    """这张卡记录的"同名之缘"名字（原版 `save.nameOverrides`）。"""
+    return _named_table(save, 'nameOverrides').get(key)
+
+
+def record_namesake(save: dict, key: str, name) -> str | None:
+    """给一张卡记"同名"：``save.nameOverrides[卡键] = 名字``，卡面显示名随之改变。"""
+    name = clean_name(name)
+    if not name or key not in set(save_keys(save)):
+        return None
+    table = save.get('nameOverrides')
+    if not isinstance(table, dict):
+        table = save['nameOverrides'] = {}
+    table[key] = name
+    return name
+
+
+def namesakes(save: dict) -> list[dict]:
+    """全部"同名"记录：``[{'key','name','person'}]``，按收藏序号升序。"""
+    return _named_records(save, 'nameOverrides')
+
+
+def _named_records(save: dict, table: str) -> list[dict]:
+    indexes = collect_indexes(save)
+    records = []
+    for key, name in _named_table(save, table).items():
+        person = person_of(key, save)
+        if not person:
+            continue
+        records.append({'key': key, 'name': name, 'person': person})
+    records.sort(key=lambda item: (indexes.get(item['key']) or 10 ** 9, item['key']))
+    return records
+
+
+def newest_key(save: dict) -> str | None:
+    """最近收录的一张卡的卡键（原版 `save.keys` 末尾，也就是最后一次抽到/领到的卡）。"""
+    keys = save_keys(save)
+    return keys[-1] if keys else None
+
+
+def decorate(person: dict, save: dict | None) -> dict:
+    """给一张 person 补上"存档相关"字段：收藏状态 / 前世。
+
+    卡面渲染（♥ 标记、前世一行）与 ``/查卡`` 详情靠这三个字段；``api`` 会重算
+    person 而丢掉这些附加字段，所以 handler 出图前统一调一次本函数。
+    """
+    if not isinstance(person, dict):
+        return person
+    save = save or {}
+    key = person_key(person)
+    patched = dict(person)
+    patched['favorite'] = is_favorite(save, key)
+    past_life = past_life_of(save, key)
+    if past_life:
+        patched['pastLife'] = past_life
+    return patched

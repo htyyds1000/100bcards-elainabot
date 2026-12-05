@@ -14,9 +14,11 @@ from __future__ import annotations
 
 import asyncio
 import functools
+import inspect
 import os
 import time
 
+from core.message.event import INTERACTION_CREATE
 from core.plugin.decorators import handler
 
 from .. import runtime
@@ -175,6 +177,116 @@ def _guard(func):
 guard = _guard
 
 
+def _store():
+    """惰性拿存档仓库（``game.store``）；模块级 import 会和 runtime 形成环。"""
+    from ..game import store
+
+    return store
+
+
+def _collection():
+    """惰性拿收藏模块（``game.collection``）。"""
+    from ..game import collection
+
+    return collection
+
+
+def _save_of(user_id) -> dict:
+    """读一份存档（同步；调用方用 ``_run`` 包起来）。"""
+    return _store().get_save(user_id)
+
+
+def _update_save(user_id, mutate):
+    """读-改-写一份存档（同一用户串行），返回 ``mutate`` 的结果。"""
+    with _store().with_lock(user_id):
+        save = _store().get_save(user_id)
+        outcome = mutate(save)
+        _store().put_save(user_id, save)
+    return outcome
+
+
+async def _decorated(event, person: dict) -> dict:
+    """出图前把"收藏状态 / 前世"这些存档字段补到 person 上（卡面 ♥ 与「前世:」靠它）。"""
+    if not isinstance(person, dict):
+        return person
+    return await _run(_decorate, person, await _run(_save_of, _uid(event)))
+
+
+def _decorate(person: dict, save: dict | None) -> dict:
+    """给 person 补上收藏 / 前世的附加字段（卡面 ♥ 与「前世:」用它）。"""
+    try:
+        return _collection().decorate(person, save)
+    except Exception:  # 装饰失败不该挡出图
+        runtime.log.warning('卡面附加字段补全失败', exc_info=True)
+        return person
+
+
+def _tier_index(tier):
+    """稀有度键 / 索引 → ``0..4`` 或 ``None``（与 ``api`` 的口径一致）。"""
+    if tier is None or isinstance(tier, bool):
+        return None
+    if isinstance(tier, int):
+        return tier if 0 <= tier <= 4 else None
+    value = str(tier).strip().upper()
+    if not value or value == 'ALL':
+        return None
+    if value.isdigit():
+        return int(value) if 0 <= int(value) <= 4 else None
+    try:
+        return texts.RARITY_KEYS.index(value)
+    except ValueError:
+        return None
+
+
+def _api_binder_takes_sort() -> bool:
+    """``api.binder`` 是否已经支持 ``sort=``（保持向前兼容：以后支持就自动接管）。"""
+    try:
+        return 'sort' in inspect.signature(api.binder).parameters
+    except (TypeError, ValueError):
+        return False
+
+
+def _binder_page(user_id, tier_index, page: int, size: int, sort: str) -> dict:
+    """图鉴分页（同步；返回结构与 ``api.binder`` 一致）。
+
+    优先走 ``api.binder``；它目前还没有 ``sort`` 参数，所以要排序时直接问
+    ``game.collection.binder``（同一份存档、同一套分页/统计数据），
+    顺便把 ``favorite`` / ``pastLife`` 这些卡面附加字段带出来。
+    """
+    if _api_binder_takes_sort():
+        try:
+            result = api.binder(user_id, tier_index, page, size, sort=sort)
+            result['sort'] = sort
+            return result
+        except TypeError:  # 签名检查过时了，退回下面的直连实现
+            pass
+    collection = api.module('collection')
+    if collection is not None and hasattr(collection, 'binder'):
+        try:
+            save = _save_of(user_id)
+            raw = collection.binder(save, tier_index, page, size, sort)
+            entries = []
+            for item in raw.get('entries') or []:
+                person = item.get('person') if isinstance(item, dict) and 'person' in item else item
+                if not isinstance(person, dict):
+                    continue
+                collect_index = item.get('collectIndex') if isinstance(item, dict) else None
+                if collect_index is None:
+                    collect_index = person.get('collectIndex')
+                entries.append({'person': person, 'collectIndex': collect_index})
+            return {
+                'ok': True, 'reason': None, 'detail': None, 'degraded': False,
+                'entries': entries, 'total': raw.get('total') or 0,
+                'page': raw.get('page') or 0, 'pages': max(1, raw.get('pages') or 1),
+                'tier': tier_index, 'counts': raw.get('counts'), 'sort': sort,
+            }
+        except Exception:
+            runtime.log.warning('图鉴排序直连失败，回退 api.binder', exc_info=True)
+    result = api.binder(user_id, tier_index, page, size)
+    result['sort'] = texts.BINDER_SORT_DEFAULT
+    return result
+
+
 # ---------------------------------------------------------------------------
 # 各指令的动作（按钮回调复用同一批函数）
 # ---------------------------------------------------------------------------
@@ -200,6 +312,7 @@ async def act_draw(event, pack_key=None, count=None):
             best_index = collect[index]
     if best_index is None:
         best_index = best.get('collectIndex')
+    best = await _decorated(event, best)
     try:
         image = await _run(service.render_card_png, best, None, collect_index=best_index)
     except Exception:
@@ -335,7 +448,7 @@ async def _claim_result(event, result):
     cards = result.get('cards') or []
     market = await _run(api.get_market, _uid(event))
     if cards:
-        best = _pick_best(cards)
+        best = await _decorated(event, _pick_best(cards))
         try:
             image = await _run(service.render_card_png, best, None,
                                collect_index=best.get('collectIndex'))
@@ -364,10 +477,12 @@ async def _claim_result(event, result):
                 buttons_rows=buttons.market_menu(market))
 
 
-async def act_binder(event, tier=None, page: int = 0):
-    """图鉴：按稀有度归档 + 翻页。"""
-    result = await _run(api.binder, _uid(event), tier, int(page or 0),
-                        buttons.BINDER_PER_PAGE)
+async def act_binder(event, tier=None, page: int = 0, sort: str | None = None):
+    """图鉴：按稀有度筛选 + 排序（分数 / 收录 / 时间）+ 翻页。"""
+    sort = texts.binder_sort_key(sort)
+    tier_index = _tier_index(tier)
+    result = await _run(_binder_page, _uid(event), tier_index, int(page or 0),
+                        buttons.BINDER_PER_PAGE, sort)
     entries = result.get('entries') or []
     tier_key = result.get('tier')
     tier_name = texts.RARITY_KEYS[tier_key] if isinstance(tier_key, int) else texts.BINDER_TIER_ALL
@@ -420,8 +535,240 @@ async def act_my(event):
                 body='\n'.join([texts.MY_TITLE] + lines), buttons_rows=buttons.my_menu())
 
 
-async def act_gift(event, code: str | None = None):
-    """领取礼物：/礼物 <码>。"""
+# ---------------------------------------------------------------------------
+# 收藏夹（原版 `save.favorites`）
+# ---------------------------------------------------------------------------
+
+
+def _find_key(user_id, query: str) -> str | None:
+    """``/收藏`` 的参数 → 卡键 ``id:age``（编号、uid、纯人物编号都认）。"""
+    found = api.find_card(user_id, query)
+    person = found.get('person')
+    return api.person_key_of(person) if person else None
+
+
+def _toggle_favorite(user_id, key: str):
+    """切换收藏状态，返回 ``(是否已收藏, 是否在收藏里)``。"""
+    def mutate(save):
+        keys = set(_collection().save_keys(save))
+        if key not in keys:
+            return (False, False)
+        return (_collection().toggle_favorite(save, key), True)
+
+    return _update_save(user_id, mutate)
+
+
+def _favorites_page(user_id, page: int, size: int) -> dict:
+    """收藏夹分页（person 里带 ``favorite=True`` / ``collectIndex``）。"""
+    save = _save_of(user_id)
+    persons = _collection().favorites(save)
+    total = len(persons)
+    size = max(1, int(size or 1))
+    pages = max(1, (total + size - 1) // size)
+    page = max(0, min(pages - 1, int(page or 0)))
+    return {'ok': True, 'total': total, 'page': page, 'pages': pages,
+            'persons': persons[page * size:(page + 1) * size]}
+
+
+async def act_favorite(event, query: str | None = None):
+    """收藏夹：``/收藏 <编号>`` 切换收藏，``/收藏`` 查看收藏夹。"""
+    uid = _uid(event)
+    if query:
+        key = await _run(_find_key, uid, query)
+        if not key:
+            image = await _notice(texts.UNKNOWN_CARD, [texts.FIND_EXAMPLE])
+            return await _send(event, image=image, caption=texts.UNKNOWN_CARD,
+                               body=texts.UNKNOWN_CARD, buttons_rows=buttons.main_menu())
+        state, owned = await _run(_toggle_favorite, uid, key)
+        if not owned:
+            image = await _notice(texts.FAV_TITLE, [texts.FAV_NOT_OWNED])
+            return await _send(event, image=image, caption=texts.FAV_TITLE,
+                               body=texts.FAV_NOT_OWNED, buttons_rows=buttons.main_menu())
+        found = await _run(api.find_card, uid, key)
+        person = found.get('person') or {}
+        decorated = await _run(_decorate, person, await _run(_save_of, uid))
+        line = texts.FAV_ADDED.format(name=decorated.get('name') or '？',
+                                      serial=texts.serial_of(decorated)) if state else \
+            texts.FAV_REMOVED.format(name=decorated.get('name') or '？',
+                                     serial=texts.serial_of(decorated))
+        try:
+            image = await _run(service.render_card_png, decorated, None,
+                               collect_index=found.get('collectIndex'),
+                               favorite=state)
+        except Exception:
+            runtime.log.exception('收藏卡面渲染失败')
+            image = await _notice(texts.FAV_TITLE, [line])
+        return await _send(event, image=image,
+                           caption=_card_summary(decorated, found.get('collectIndex')),
+                           body='\n'.join([texts.FAV_TITLE, line, texts.FAV_HINT]),
+                           buttons_rows=buttons.card_menu(found.get('serial') or ''))
+    return await act_favorites_list(event)
+
+
+async def act_favorites_list(event, page: int = 0):
+    """收藏夹列表（``/收藏`` 与按钮 ``bc:fav:<page>`` 共用）。"""
+    result = await _run(_favorites_page, _uid(event), int(page or 0),
+                        buttons.BINDER_PER_PAGE)
+    persons = result.get('persons') or []
+    footer = texts.favorites_stats_text(result)
+    if not persons:
+        image = await _notice(texts.FAV_TITLE, [texts.FAV_EMPTY], footer=footer)
+        return await _send(event, image=image, caption=texts.FAV_TITLE,
+                           body=f'{texts.FAV_EMPTY}\n{texts.FAV_USAGE}',
+                           buttons_rows=buttons.main_menu())
+    entries = [{'person': person, 'collectIndex': person.get('collectIndex')}
+               for person in persons]
+    try:
+        image = await _run(service.render_binder_png, entries, width=None, cols=4,
+                           title=texts.FAV_TITLE, footer=footer)
+    except Exception:
+        runtime.log.exception('收藏夹图渲染失败')
+        image = await _notice(texts.FAV_TITLE, [footer])
+    lines = [texts.favorite_line(index, person) for index, person in
+             enumerate(persons, 1 + int(result.get('page') or 0) * buttons.BINDER_PER_PAGE)]
+    body = '\n'.join([texts.FAV_TITLE] + lines + ['', footer, texts.FAV_HINT])
+    await _send(event, image=image, caption=footer, body=body,
+                buttons_rows=buttons.favorites_menu(result))
+
+
+# ---------------------------------------------------------------------------
+# 前世回忆 / 同名之缘（原版 `save.pastLives` / `save.nameOverrides`）
+# ---------------------------------------------------------------------------
+
+
+def _record_name(user_id, name: str, table: str):
+    """把名字记到"最近收录的一张卡"上，返回 ``(卡键, person, 写入的名字)``。"""
+    def mutate(save):
+        key = _collection().newest_key(save)
+        if not key:
+            return (None, None, None)
+        record = (_collection().record_past_life if table == 'pastLives'
+                  else _collection().record_namesake)
+        written = record(save, key, name)
+        if not written:
+            return (None, None, None)
+        return (key, _collection().person_of(key, save), written)
+
+    return _update_save(user_id, mutate)
+
+
+def _named_records(user_id, table: str) -> list[dict]:
+    """读全部"前世"/"同名"记录。"""
+    save = _save_of(user_id)
+    loader = _collection().past_lives if table == 'pastLives' else _collection().namesakes
+    return loader(save)
+
+
+def _current_pack_name(user_id) -> str:
+    """当前卡包的中文名（``/回忆`` 的提示用）。"""
+    try:
+        from ..game import data as game_data
+
+        key = api.current_pack(user_id)
+        kind = str(key or '').split(':')[0]
+        return (game_data.PACK_KINDS.get(kind) or {}).get('name') or kind or '卡包'
+    except Exception:
+        return '卡包'
+
+
+async def act_recall(event, name: str | None = None):
+    """前世回忆：``/回忆 <名字>`` 记录，``/回忆`` 查看。"""
+    uid = _uid(event)
+    name = str(name or '').strip()
+    if not name:
+        records = await _run(_named_records, uid, 'pastLives')
+        if not records:
+            image = await _notice(texts.RECALL_TITLE, [texts.RECALL_EMPTY])
+            return await _send(event, image=image, caption=texts.RECALL_TITLE,
+                               body='\n'.join([texts.RECALL_EMPTY, texts.RECALL_USAGE]),
+                               buttons_rows=buttons.recall_menu())
+        entries = [{'person': item['person'], 'collectIndex': item['person'].get('collectIndex')}
+                   for item in records[:buttons.BINDER_PER_PAGE]]
+        footer = texts.RECALL_STATS.format(total=len(records))
+        try:
+            image = await _run(service.render_binder_png, entries, width=None, cols=4,
+                               title=texts.RECALL_TITLE, footer=footer)
+        except Exception:
+            runtime.log.exception('前世回忆图渲染失败')
+            image = await _notice(texts.RECALL_TITLE, [footer])
+        lines = [texts.recall_line(index, record)
+                 for index, record in enumerate(records[:buttons.BINDER_PER_PAGE], 1)]
+        return await _send(event, image=image, caption=footer,
+                           body='\n'.join([texts.RECALL_TITLE] + lines +
+                                          ['', footer, texts.RECALL_HINT]),
+                           buttons_rows=buttons.recall_menu())
+    key, person, written = await _run(_record_name, uid, name, 'pastLives')
+    if not key or not person:
+        image = await _notice(texts.RECALL_TITLE, [texts.RECALL_EMPTY])
+        return await _send(event, image=image, caption=texts.RECALL_TITLE,
+                           body='\n'.join([texts.RECALL_EMPTY, texts.RECALL_USAGE]),
+                           buttons_rows=buttons.recall_menu())
+    decorated = await _run(_decorate, person, await _run(_save_of, uid))
+    line = texts.recall_done(written, decorated)
+    pack = await _run(_current_pack_name, uid)
+    try:
+        image = await _run(service.render_card_png, decorated, None,
+                           collect_index=decorated.get('collectIndex'))
+    except Exception:
+        runtime.log.exception('前世卡面渲染失败')
+        image = await _notice(texts.RECALL_TITLE, [line])
+    await _send(event, image=image,
+                caption=_card_summary(decorated, decorated.get('collectIndex')),
+                body='\n'.join([texts.RECALL_TITLE, line,
+                                texts.RECALL_ON_PACK.format(pack=pack),
+                                texts.RECALL_PACK_HINT, texts.NAME_PACK_HINT]),
+                buttons_rows=buttons.recall_menu())
+
+
+async def act_namesake(event, name: str | None = None):
+    """同名之缘：``/同名 <名字>`` 记录，``/同名`` 查看。"""
+    uid = _uid(event)
+    name = str(name or '').strip()
+    if not name:
+        records = await _run(_named_records, uid, 'nameOverrides')
+        if not records:
+            image = await _notice(texts.NAMESAKE_TITLE, [texts.NAMESAKE_EMPTY])
+            return await _send(event, image=image, caption=texts.NAMESAKE_TITLE,
+                               body='\n'.join([texts.NAMESAKE_EMPTY, texts.NAMESAKE_USAGE]),
+                               buttons_rows=buttons.namesake_menu())
+        entries = [{'person': item['person'], 'collectIndex': item['person'].get('collectIndex')}
+                   for item in records[:buttons.BINDER_PER_PAGE]]
+        footer = texts.NAMESAKE_STATS.format(total=len(records))
+        try:
+            image = await _run(service.render_binder_png, entries, width=None, cols=4,
+                               title=texts.NAMESAKE_TITLE, footer=footer)
+        except Exception:
+            runtime.log.exception('同名之缘图渲染失败')
+            image = await _notice(texts.NAMESAKE_TITLE, [footer])
+        lines = [texts.recall_line(index, record)
+                 for index, record in enumerate(records[:buttons.BINDER_PER_PAGE], 1)]
+        return await _send(event, image=image, caption=footer,
+                           body='\n'.join([texts.NAMESAKE_TITLE] + lines +
+                                          ['', footer, texts.NAMESAKE_HINT]),
+                           buttons_rows=buttons.namesake_menu())
+    key, person, written = await _run(_record_name, uid, name, 'nameOverrides')
+    if not key or not person:
+        image = await _notice(texts.NAMESAKE_TITLE, [texts.NAMESAKE_EMPTY])
+        return await _send(event, image=image, caption=texts.NAMESAKE_TITLE,
+                           body='\n'.join([texts.NAMESAKE_EMPTY, texts.NAMESAKE_USAGE]),
+                           buttons_rows=buttons.namesake_menu())
+    decorated = await _run(_decorate, person, await _run(_save_of, uid))
+    line = texts.NAMESAKE_DONE.format(who=written)
+    try:
+        image = await _run(service.render_card_png, decorated, None,
+                           collect_index=decorated.get('collectIndex'))
+    except Exception:
+        runtime.log.exception('同名卡面渲染失败')
+        image = await _notice(texts.NAMESAKE_TITLE, [line])
+    await _send(event, image=image,
+                caption=_card_summary(decorated, decorated.get('collectIndex')),
+                body='\n'.join([texts.NAMESAKE_TITLE, line, texts.NAMESAKE_HINT,
+                                texts.NAME_PACK_HINT]),
+                buttons_rows=buttons.namesake_menu())
+
+
+async def act_gift(event, code: str | None = None, source: str | None = None):
+    """领取礼物：/礼物 <码>（``source='image'`` 表示码是从图片里解出来的）。"""
     if not code:
         image = await _notice(texts.GIFT_TITLE, [texts.GIFT_USAGE])
         return await _send(event, image=image, caption=texts.GIFT_TITLE,
@@ -440,7 +787,7 @@ async def act_gift(event, code: str | None = None):
         image = await _notice(texts.GIFT_TITLE, [line])
         return await _send(event, image=image, caption=texts.GIFT_TITLE, body=line,
                            buttons_rows=buttons.gift_menu())
-    person = result.get('person') or {}
+    person = await _decorated(event, result.get('person') or {})
     try:
         image = await _run(service.render_card_png, person, None,
                            collect_index=person.get('collectIndex'))
@@ -450,8 +797,11 @@ async def act_gift(event, code: str | None = None):
     line = texts.GIFT_OK.format(name=person.get('name') or '？')
     quota = texts.GIFT_QUOTA.format(used=result.get('daily_used') or 0,
                                     limit=result.get('daily_limit') or 0)
+    lines = [line, quota]
+    if source == 'image':
+        lines.insert(0, texts.IMAGE_FOUND)
     await _send(event, image=image, caption=_card_summary(person, person.get('collectIndex')),
-                body=f'{line}\n{quota}', buttons_rows=buttons.card_menu())
+                body='\n'.join(lines), buttons_rows=buttons.card_menu())
 
 
 async def act_share(event, serial: str | None = None):
@@ -492,6 +842,7 @@ async def act_find(event, query: str | None = None):
         image = await _notice(texts.UNKNOWN_CARD, [texts.FIND_EXAMPLE])
         return await _send(event, image=image, caption=texts.UNKNOWN_CARD,
                            body=texts.UNKNOWN_CARD, buttons_rows=buttons.main_menu())
+    person = await _decorated(event, person)
     try:
         image = await _run(service.render_card_png, person, None,
                            collect_index=found.get('collectIndex'))
@@ -636,12 +987,33 @@ async def cmd_market(event, match):
     await act_market(event)
 
 
-@handler(r'^/?(?:图鉴|收藏|binder)(?:\s+(\S+))?(?:\s+(\d+))?$', name='图鉴', desc='按稀有度归档')
+@handler(r'^/?(?:图鉴|binder)(?:\s+(\S+))?(?:\s+(\d+))?$', name='图鉴', desc='按稀有度筛选 + 排序')
 @_guard
 async def cmd_binder(event, match):
     tier = match.group(1) if match and match.group(1) else None
     page = int(match.group(2) or 0) if match and match.group(2) else 0
-    await act_binder(event, tier, max(0, page - 1) if page else 0)
+    await act_binder(event, tier, max(0, page - 1) if page else 0, texts.BINDER_SORT_DEFAULT)
+
+
+@handler(r'^/?(?:收藏|收藏夹|favorite|favorites|fav)(?:\s+(\S+))?$',
+         name='收藏夹', desc='收藏 / 取消收藏一张卡，或查看收藏夹')
+@_guard
+async def cmd_favorite(event, match):
+    await act_favorite(event, match.group(1) if match else None)
+
+
+@handler(r'^/?(?:回忆|前世|前世回忆|recall)(?:\s+(\S+))?$',
+         name='前世回忆', desc='给最近收录的卡记录前世')
+@_guard
+async def cmd_recall(event, match):
+    await act_recall(event, match.group(1) if match else None)
+
+
+@handler(r'^/?(?:同名|同名之缘|namesake)(?:\s+(\S+))?$',
+         name='同名之缘', desc='给最近收录的卡记录同名之缘')
+@_guard
+async def cmd_namesake(event, match):
+    await act_namesake(event, match.group(1) if match else None)
 
 
 @handler(r'^/?(?:奖杯|成就|trophy)$', name='奖杯', desc='奖杯与成就')
@@ -678,3 +1050,60 @@ async def cmd_help(event, match):
 @_guard
 async def cmd_settings(event, match):
     await act_settings(event)
+
+
+# ---------------------------------------------------------------------------
+# 图鉴的筛选 / 排序 / 翻页按钮
+#
+# 这几个按钮比 ``handlers/interactions.py`` 的总入口（``^bc:``）更具体，所以这里
+# 用更高的 priority + ``block=True`` 单独接管：命中后不再交给总入口，
+# 免得同一条回调被处理两次（总入口会把 ``bc:sort:index`` 当成"未知按钮"）。
+# ---------------------------------------------------------------------------
+
+@handler(r'^bc:(?:tier|sort|pg|fav)(?::.*)?$', name='图鉴按钮', desc='图鉴筛选/排序/翻页',
+         event_types=[INTERACTION_CREATE], priority=30, block=True)
+async def on_binder_interaction(event, match):
+    """``bc:tier:<稀有度>:<排序>`` / ``bc:sort:<排序>:<稀有度>`` /
+    ``bc:pg:<页码>:<稀有度>:<排序>`` / ``bc:fav:<页码>`` 的统一入口。"""
+    try:
+        event.set_callback_code(0)
+    except Exception:
+        runtime.log.exception('交互应答失败')
+    if not runtime.enabled():
+        return await event.reply(texts.MAINTENANCE)
+    data = str(getattr(event, 'content', '') or '').strip()
+    if not data.startswith(texts.PREFIX):
+        return None
+    parts = [part for part in data[len(texts.PREFIX):].split(':') if part != '']
+    head, args = (parts[0] if parts else ''), parts[1:]
+    try:
+        if head == 'tier':
+            tier = args[0] if args else 'all'
+            sort = args[1] if len(args) > 1 else texts.BINDER_SORT_DEFAULT
+            await act_binder(event, _tier_arg(tier), 0, sort)
+        elif head == 'sort':
+            sort = args[0] if args else texts.BINDER_SORT_DEFAULT
+            tier = args[1] if len(args) > 1 else 'all'
+            await act_binder(event, _tier_arg(tier), 0, sort)
+        elif head == 'pg':
+            page = int(args[0]) if args and args[0].isdigit() else 0
+            tier = args[1] if len(args) > 1 else 'all'
+            sort = args[2] if len(args) > 2 else texts.BINDER_SORT_DEFAULT
+            await act_binder(event, _tier_arg(tier), page, sort)
+        elif head == 'fav':
+            page = int(args[0]) if args and args[0].isdigit() else 0
+            await act_favorites_list(event, page)
+    except asyncio.TimeoutError:
+        runtime.log.warning(f'图鉴按钮超时: {data}')
+        await event.reply(texts.ERROR_TIMEOUT, buttons=buttons.binder_menu({}))
+    except Exception:
+        runtime.log.exception(f'图鉴按钮失败: {data}')
+        await event.reply(texts.ERROR_GENERIC, buttons=buttons.main_menu())
+    return None
+
+
+def _tier_arg(text):
+    """``'all'`` / 空 → ``None``；``'SR'`` 原样返回（``_tier_index`` 再换算）。"""
+    if not text or str(text).lower() == 'all':
+        return None
+    return str(text).upper()

@@ -9,12 +9,18 @@
     bc:claim:3           领取货架第 3 个报价
     bc:base / bc:gold    免费基础包 / 等级黄金包
     bc:binder            图鉴第一页
-    bc:tier:SR           图鉴按稀有度筛选
-    bc:pg:2:SR           图鉴第 2 页（保留稀有度筛选）
+    bc:tier:SR:score     图鉴按稀有度筛选（后面带排序键，缺省=分数）
+    bc:sort:index:SR     图鉴换排序（分数 / 收录 / 时间，保留稀有度筛选）
+    bc:pg:2:SR:time      图鉴第 2 页（保留稀有度筛选与排序）
+    bc:fav               打开收藏夹
     bc:pk:1              卡包列表第 1 页
     bc:level / bc:trophy / bc:my / bc:share / bc:help / bc:settings
     bc:set:render.show_collect_index     切换某个开关
     bc:reset             重置存档（带二次确认）
+
+``bc:tier`` / ``bc:sort`` / ``bc:pg`` / ``bc:fav`` 由 :mod:`handlers.commands` 里
+``on_binder_interaction`` 处理（``block=True``，不会与 :mod:`handlers.interactions`
+的总入口抢同一份 data）。
 """
 
 from __future__ import annotations
@@ -118,28 +124,30 @@ def market_menu(result: dict) -> list[list[dict]]:
 
 
 def binder_menu(result: dict) -> list[list[dict]]:
-    """图鉴键盘：稀有度筛选 + 翻页。"""
+    """图鉴键盘：稀有度筛选 + 排序 + 翻页（正好 5 行 × 3 列，不会被裁）。"""
     page = int(result.get('page') or 0)
     pages = max(1, int(result.get('pages') or 1))
     tier = result.get('tier')
     tier_key = texts.RARITY_KEYS[tier] if isinstance(tier, int) and 0 <= tier < 5 else ''
-    rows: list[list[dict]] = [[_callback('全部', 'tier:all', 4 if tier is None else 1)]]
-    row: list[dict] = []
-    for index, key in enumerate(texts.RARITY_KEYS):
-        row.append(_callback(key, f'tier:{key}', 4 if tier_key == key else 1))
-        if len(row) >= 3:
-            rows.append(row)
-            row = []
-    if row:
-        rows.append(row)
+    sort = texts.binder_sort_key(result.get('sort'))
+    # 第 1~2 行：稀有度筛选（全部 + N/R/SR/SSR/UR，3 列断行）
+    chips = [_callback('全部', f'tier:all:{sort}', 4 if tier is None else 1)]
+    chips += [_callback(key, f'tier:{key}:{sort}', 4 if tier_key == key else 1)
+              for key in texts.RARITY_KEYS]
+    rows: list[list[dict]] = [chips[0:3], chips[3:6]]
+    # 第 3 行：排序（分数高→低 / 收录顺序 / 时间倒序）
+    rows.append([_callback(texts.BINDER_SORT_BUTTONS[key], f'sort:{key}:{tier_key or "all"}',
+                           4 if sort == key else 1) for key in texts.BINDER_SORT_KEYS])
+    # 第 4 行：翻页（保留稀有度与排序）
     nav = []
     if page > 0:
-        nav.append(_callback('⬅️ 上一页', f'pg:{page - 1}:{tier_key or "all"}', 0))
+        nav.append(_callback('⬅️ 上一页', f'pg:{page - 1}:{tier_key or "all"}:{sort}', 0))
     if page + 1 < pages:
-        nav.append(_callback('下一页 ➡️', f'pg:{page + 1}:{tier_key or "all"}', 0))
+        nav.append(_callback('下一页 ➡️', f'pg:{page + 1}:{tier_key or "all"}:{sort}', 0))
     if nav:
         rows.append(nav)
-    rows.append([_callback('🎴 抽卡', 'draw', 4), _callback('🙋 我的', 'my'),
+    # 第 5 行：常用动作
+    rows.append([_callback('🎴 抽卡', 'draw', 4), _callback('♥ 收藏夹', 'fav'),
                  _callback('📖 帮助', 'help', 0)])
     return rows
 
@@ -175,7 +183,8 @@ def card_menu(serial: str = '') -> list[list[dict]]:
     """单卡页（查卡 / 抽卡结果 / 礼物）键盘。"""
     rows = [[_callback('🎴 抽卡', 'draw', 4), _callback('📚 图鉴', 'binder'),
              _callback('💌 分享', f'share:{serial}' if serial else 'share')]]
-    rows.append([_input('🔍 查卡', '/查卡 '), _callback('📖 帮助', 'help', 0)])
+    rows.append([_input('🔍 查卡', '/查卡 '), _input('♥ 收藏', '/收藏 '),
+                 _callback('📖 帮助', 'help', 0)])
     return rows
 
 
@@ -214,6 +223,39 @@ def gift_menu() -> list[list[dict]]:
     return [
         [_input('🎁 输入礼物码', '/礼物 '), _callback('💌 我的分享卡', 'share')],
         [_callback('📖 帮助', 'help', 0)],
+    ]
+
+
+def favorites_menu(result: dict) -> list[list[dict]]:
+    """收藏夹键盘：翻页 + 图鉴（``bc:fav:<page>``）。"""
+    page = int(result.get('page') or 0)
+    pages = max(1, int(result.get('pages') or 1))
+    rows: list[list[dict]] = []
+    nav = []
+    if page > 0:
+        nav.append(_callback('⬅️ 上一页', f'fav:{page - 1}', 0))
+    if page + 1 < pages:
+        nav.append(_callback('下一页 ➡️', f'fav:{page + 1}', 0))
+    if nav:
+        rows.append(nav)
+    rows.append([_callback('📚 图鉴', 'binder'), _callback('🎴 抽卡', 'draw', 4),
+                 _callback('📖 帮助', 'help', 0)])
+    return rows
+
+
+def recall_menu() -> list[list[dict]]:
+    """前世回忆页键盘。"""
+    return [
+        [_input('🕯 记录前世', '/回忆 '), _callback('📚 图鉴', 'binder')],
+        [_callback('🎴 抽卡', 'draw', 4), _callback('📖 帮助', 'help', 0)],
+    ]
+
+
+def namesake_menu() -> list[list[dict]]:
+    """同名之缘页键盘。"""
+    return [
+        [_input('🪞 记录同名', '/同名 '), _callback('📚 图鉴', 'binder')],
+        [_callback('🎴 抽卡', 'draw', 4), _callback('📖 帮助', 'help', 0)],
     ]
 
 
