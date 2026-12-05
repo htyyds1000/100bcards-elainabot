@@ -69,22 +69,22 @@ def _resolve(params) -> tuple[dict | None, str | None]:
     """按 ``id`` / ``age`` 参数还原一张卡；返回 (person, 错误说明)。"""
     raw_id = (params.get('id') or '').strip()
     if not raw_id:
-        return None, '缺少 id 参数（示例：0017252811549-0329）'
+        return None, texts.PREVIEW_NO_ID
     parsed = api.parse_card_query(raw_id)
     if parsed is None:
-        return None, f'看不懂这个编号：{raw_id}'
+        return None, texts.PREVIEW_BAD_ID.format(value=raw_id)
     person_id, age = parsed
     raw_age = (params.get('age') or '').strip()
     if raw_age:
         try:
             age = int(raw_age)
         except ValueError:
-            return None, f'age 参数不是整数：{raw_age}'
+            return None, texts.PREVIEW_BAD_AGE.format(value=raw_age)
     if age is None:
         age = 0
     person = api.person_of(f'{person_id}:{age}')
     if person is None:
-        return None, f'这个编号算不出卡：{person_id}:{age}'
+        return None, texts.PREVIEW_NO_CARD.format(value=f'{person_id}:{age}')
     return person, None
 
 

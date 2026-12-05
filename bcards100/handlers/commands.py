@@ -142,7 +142,7 @@ async def act_draw(event, pack_key=None, count=None):
         reason = result.get('reason')
         lines = [texts.PENDING if reason == 'pending' else texts.DRAW_NOTHING]
         if result.get('detail') and reason == 'error':
-            lines.append('（详情已写进日志）')
+            lines.append(texts.DRAW_ERROR_LOGGED)
         image = await _notice(texts.DRAW_TITLE, lines)
         return await _send(event, image=image, caption=texts.DRAW_TITLE,
                            body='\n'.join(lines), buttons_rows=buttons.draw_menu())
@@ -182,8 +182,8 @@ async def act_packs(event, page: int = 0):
     window = items[page * per_page:(page + 1) * per_page]
     tiles = [{
         'title': item.get('name'),
-        'sub': f"拥有 {item.get('owned') or 0}",
-        'note': '当前' if item.get('current') else '',
+        'sub': f"{texts.TILE_OWNED} {item.get('owned') or 0}",
+        'note': texts.TILE_CURRENT if item.get('current') else '',
         'tier': int(item.get('tier') or 0),
         'artLabel': texts.shelf_label(item.get('shelf')),
     } for item in window]
@@ -236,7 +236,8 @@ async def act_market(event):
     offers = result.get('offers') or []
     tiles = [{
         'title': offer.get('name'),
-        'sub': '已领取' if offer.get('claimed') else ('免费' if offer.get('free') else ''),
+        'sub': (texts.TILE_CLAIMED if offer.get('claimed')
+                else (texts.TILE_FREE if offer.get('free') else '')),
         'note': str(int(offer.get('index') or 0) + 1),
         'tier': int(offer.get('tier') or 0),
         'artLabel': texts.shelf_label(offer.get('shelf')),
@@ -268,24 +269,52 @@ async def act_claim_gold(event):
     await _claim_result(event, await _run(api.claim_gold, _uid(event)))
 
 
-async def _claim_result(event, result):
-    """领取类动作的统一回复。"""
-    cards = result.get('cards') or []
-    if not result.get('ok') or not cards:
-        lines = [texts.PENDING if result.get('reason') == 'pending' else texts.MARKET_EMPTY]
-        image = await _notice(texts.MARKET_TITLE, lines)
-        return await _send(event, image=image, caption=texts.MARKET_TITLE,
-                           body='\n'.join(lines), buttons_rows=buttons.main_menu())
-    best = _pick_best(cards)
+def _pack_name_count(pack) -> tuple[str, int]:
+    """``'base:5'`` → ``('基础包', 5)``。"""
+    from ..game import data as game_data
+
+    text = str(pack or '')
+    kind = text.split(':')[0]
+    name = (game_data.PACK_KINDS.get(kind) or {}).get('name') or kind or '卡包'
     try:
-        image = await _run(service.render_card_png, best, None,
-                           collect_index=best.get('collectIndex'))
-    except Exception:
-        runtime.log.exception('卡面渲染失败')
-        image = await _notice(texts.DRAW_TITLE, texts.card_lines(cards))
-    body = '\n'.join([texts.DRAW_TITLE] + texts.card_lines(cards) + ['', texts.MARKET_HINT])
-    await _send(event, image=image, caption=_card_summary(best, best.get('collectIndex')),
-                body=body, buttons_rows=buttons.market_menu(await _run(api.get_market, _uid(event))))
+        count = int(text.split(':')[1])
+    except (IndexError, ValueError):
+        count = 1
+    return name, max(1, count)
+
+
+async def _claim_result(event, result):
+    """领取类动作的统一回复：领到卡 → 出卡面；领到卡包 → 出提示图；失败 → 说明原因。"""
+    cards = result.get('cards') or []
+    market = await _run(api.get_market, _uid(event))
+    if cards:
+        best = _pick_best(cards)
+        try:
+            image = await _run(service.render_card_png, best, None,
+                               collect_index=best.get('collectIndex'))
+        except Exception:
+            runtime.log.exception('卡面渲染失败')
+            image = await _notice(texts.DRAW_TITLE, texts.card_lines(cards))
+        body = '\n'.join([texts.DRAW_TITLE] + texts.card_lines(cards) +
+                          ['', texts.MARKET_HINT])
+        return await _send(event, image=image,
+                           caption=_card_summary(best, best.get('collectIndex')),
+                           body=body, buttons_rows=buttons.market_menu(market))
+    reason = result.get('reason')
+    if result.get('ok') and result.get('pack'):
+        name, count = _pack_name_count(result['pack'])
+        line = texts.MARKET_GOT_PACK.format(name=name, count=count)
+    else:
+        line = {
+            'claimed': texts.MARKET_CLAIMED,
+            'cooldown': texts.MARKET_BASE_COOLDOWN,
+            'level': texts.MARKET_GOLD_LEVEL.format(need=market.get('gold_need') or 10),
+            'bad-index': texts.MARKET_BAD_OFFER,
+            'pending': texts.PENDING,
+        }.get(reason, texts.MARKET_CLAIM_FAILED)
+    image = await _notice(texts.MARKET_TITLE, [line])
+    await _send(event, image=image, caption=texts.MARKET_TITLE, body=line,
+                buttons_rows=buttons.market_menu(market))
 
 
 async def act_binder(event, tier=None, page: int = 0):
@@ -407,13 +436,13 @@ async def act_share(event, serial: str | None = None):
 async def act_find(event, query: str | None = None):
     """查卡：/查卡 <编号>。"""
     if not query:
-        image = await _notice(texts.UNKNOWN_CARD, ['格式示例：0017252811549-0329'])
+        image = await _notice(texts.UNKNOWN_CARD, [texts.FIND_EXAMPLE])
         return await _send(event, image=image, caption=texts.UNKNOWN_CARD,
                            body=texts.UNKNOWN_CARD, buttons_rows=buttons.main_menu())
     found = await _run(api.find_card, _uid(event), query)
     person = found.get('person')
     if not person:
-        image = await _notice(texts.UNKNOWN_CARD, ['格式示例：0017252811549-0329'])
+        image = await _notice(texts.UNKNOWN_CARD, [texts.FIND_EXAMPLE])
         return await _send(event, image=image, caption=texts.UNKNOWN_CARD,
                            body=texts.UNKNOWN_CARD, buttons_rows=buttons.main_menu())
     try:
@@ -424,7 +453,7 @@ async def act_find(event, query: str | None = None):
         image = await _notice(person.get('name') or '？', texts.card_meta(person))
     lines = texts.card_meta(person)
     if not found.get('owned'):
-        lines.append('（这张卡还不在你的收藏里）')
+        lines.append(texts.CARD_NOT_OWNED)
     await _send(event, image=image, caption=_card_summary(person, found.get('collectIndex')),
                 body='\n'.join(lines), buttons_rows=buttons.card_menu(found.get('serial') or ''))
 

@@ -18,6 +18,7 @@ import os
 import threading
 import time
 from collections import OrderedDict
+import re
 from functools import lru_cache
 
 from PIL import Image, ImageDraw, ImageFont
@@ -477,12 +478,25 @@ def ui_font(size: int, bold: bool = True):
     return fonts.font(max(6, int(size)), 'bold' if bold else 'regular').cjk
 
 
-#: 变体选择符（VS15/VS16）：系统字体常把它们画成"豆腐块"，提示图里直接丢掉
-_VARIATION_SELECTORS = {'\ufe0e', '\ufe0f'}
+#: 中文界面字体（思源/LXGW 等）没有 emoji 字形，会画成"问号豆腐块"，
+#: 所以提示图里的文字统一把 emoji / 变体选择符滤掉（聊天正文里仍然保留 emoji）。
+_EMOJI_STRIP = re.compile(
+    '[\U0001F000-\U0001FAFF'      # emoji 主体
+    '\u2600-\u27BF'               # 杂项符号 / 装饰符号（☀ ✅ ✨ …）
+    '\u2B00-\u2BFF'               # ⬆ ⭐ 等
+    '\u2300-\u23FF'               # ⏳ ⌛ 等
+    '\u2190-\u21FF'               # 箭头
+    '\u2122\u2139\u3030\u303D\u3297\u3299'
+    '\uFE0E\uFE0F\u200D]'         # 变体选择符 / ZWJ
+)
+_MULTI_SPACE = re.compile(r'[ \t]{2,}')
 
 
 def _clean_ui_text(text) -> str:
-    return ''.join(char for char in str(text) if char not in _VARIATION_SELECTORS)
+    """提示图文字清理：去掉 emoji、合并多余空格（避免画出豆腐块）。"""
+    cleaned = _EMOJI_STRIP.sub('', str(text))
+    cleaned = _MULTI_SPACE.sub(' ', cleaned)
+    return cleaned.strip()
 
 
 def ui_text_width(text: str, size: int, bold: bool = True) -> float:

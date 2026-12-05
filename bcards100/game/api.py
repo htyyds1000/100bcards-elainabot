@@ -485,13 +485,20 @@ _SHELF_TIERS = {'normal': 0, 'blue': 1, 'purple': 2, 'gold': 3}
 
 
 def _offers_of(result) -> list[dict]:
-    """把市场模块的返回值整理成报价列表。"""
+    """把市场模块的报价列表整理成统一结构。
+
+    ``game.market`` 的货架是 **卡包 key 列表**（``['cnRare:5', 'base:1', …]``），
+    这里补上中文名、货架稀有度和张数；也兼容已经是字典的写法。
+    """
     raw_offers = []
+    claimed = []
     if isinstance(result, dict):
         for name in ('offers', 'shelf', 'slots', 'items'):
             if isinstance(result.get(name), (list, tuple)):
                 raw_offers = list(result[name])
                 break
+        if isinstance(result.get('claimed'), (list, tuple)):
+            claimed = [int(item) for item in result['claimed'] if isinstance(item, int)]
     elif isinstance(result, (list, tuple)):
         raw_offers = list(result)
     offers = []
@@ -501,33 +508,69 @@ def _offers_of(result) -> list[dict]:
         if not isinstance(raw, dict):
             continue
         key = raw.get('pack') or raw.get('key') or raw.get('pack_key')
-        info = game_data.PACK_KINDS.get(str(key).split(':')[0]) or {}
+        kind = str(key).split(':')[0] if key else None
+        info = game_data.PACK_KINDS.get(kind) or {}
         shelf = raw.get('shelf') or info.get('shelf') or 'normal'
+        count = raw.get('count') or raw.get('cards')
+        if count is None and key and ':' in str(key):
+            try:
+                count = int(str(key).split(':')[1])
+            except (IndexError, ValueError):
+                count = None
+        position = int(raw.get('index', index))
         offers.append({
-            'index': int(raw.get('index', index)),
+            'index': position,
             'key': key,
-            'kind': str(key).split(':')[0] if key else None,
+            'kind': kind,
             'name': raw.get('name') or info.get('name') or str(key or '卡包'),
             'shelf': shelf,
             'tier': int(raw.get('tier', _SHELF_TIERS.get(shelf, 0))),
+            'count': count,
             'free': bool(raw.get('free')),
-            'claimed': bool(raw.get('claimed')),
-            'count': raw.get('count') or raw.get('cards'),
+            'claimed': bool(raw.get('claimed')) or position in claimed,
             'note': raw.get('note') or '',
         })
     return offers
 
 
+def _market_helpers(market):
+    """取市场模块里的常量与辅助函数（缺失时用同样的默认值兜底）。"""
+    now_ms = int(time.time() * 1000)
+
+    def get(name, default):
+        value = getattr(market, name, default) if market is not None else default
+        return default if value is None else value
+
+    return {
+        'interval': int(get('SHELF_INTERVAL', 15 * 60 * 1000)),
+        'base_cd': int(get('BASE_CD', 5 * 60 * 1000)),
+        'base_gift': get('BASE_GIFT', 'base:1'),
+        'base_gift_n': int(get('BASE_GIFT_N', 5)),
+        'market_free': get('MARKET_FREE', 'goldFamous:1'),
+        'gold_taken': getattr(market, 'gold_taken', None) if market is not None else None,
+        'gold_need': getattr(market, 'gold_need', None) if market is not None else None,
+        'base_left': getattr(market, 'base_left', None) if market is not None else None,
+        'now': now_ms,
+    }
+
+
 def get_market(user_id, now_ms: int | None = None) -> dict:
     """读市场货架状态（15 分钟一个 slot）。
 
-    返回 ``{'ok', 'offers': [...], 'refresh_at', 'base_available', 'base_ready_at',
-    'gold_available', 'degraded', 'reason'}``；``refresh_at`` 为下一个 slot 的毫秒时间戳。
-    降级：``game.market`` 缺失时 ``ok=False, reason='pending'``，``offers`` 为空。
+    返回
+    ----
+    ``{'ok', 'offers': [{'index','key','name','count','shelf','tier','claimed'}],
+       'refresh_at', 'base_available', 'base_ready_at', 'gold_available', 'gold_need',
+       'degraded', 'reason'}``
+
+    ``refresh_at`` / ``base_ready_at`` 都是毫秒时间戳（0 表示没有冷却）。
+    降级：``game.market`` 缺失时 ``ok=False, reason='pending'``、``offers`` 为空。
     """
     market = module('market')
     if market is None:
-        return _pending(offers=[], refresh_at=None, base_available=False, gold_available=False)
+        return _pending(offers=[], refresh_at=None, base_available=False,
+                        base_ready_at=None, gold_available=False, gold_need=None)
+    now = int(now_ms if now_ms is not None else time.time() * 1000)
     save = store.get_save(user_id)
     fn = getattr(market, 'market_state', None) or getattr(market, 'state', None)
     if fn is None:
@@ -535,59 +578,90 @@ def get_market(user_id, now_ms: int | None = None) -> dict:
         result['detail'] = 'game.market 没有 market_state 函数'
         return result
     try:
-        raw = _call(fn, {'save': save, 'data': save, 'state': save, 'save_state': save,
-                         'user_id': user_id, 'uid': user_id,
-                         'now_ms': now_ms if now_ms is not None else int(time.time() * 1000),
-                         'now': now_ms})
+        raw = _call(fn, {'save': save, 'data': save, 'save_state': save,
+                         'user_id': user_id, 'uid': user_id, 'now_ms': now, 'now': now})
     except Exception as error:
         runtime.log.exception('读取市场失败')
         return _failed(error, offers=[])
+    helpers = _market_helpers(market)
     offers = _offers_of(raw)
-    payload = raw if isinstance(raw, dict) else {}
+    interval = helpers['interval']
+    # 下一次换货的时间：slot 起点 + 间隔
+    refresh_at = (now // interval + 1) * interval
+    base_at = int((raw or {}).get('baseAt') or 0) if isinstance(raw, dict) else 0
+    gold_need = None
+    gold_available = False
+    if helpers['gold_taken'] is not None and isinstance(raw, dict):
+        try:
+            gold_available = not bool(helpers['gold_taken'](save, raw))
+        except Exception:
+            gold_available = False
+    if helpers['gold_need'] is not None and isinstance(raw, dict):
+        try:
+            gold_need = int(helpers['gold_need'](raw))
+        except Exception:
+            gold_need = None
+    # market_state 会原地 restock（改 save['market']），这里落盘以免每次重开都换货架
+    try:
+        store.put_save(user_id, save)
+    except Exception:
+        runtime.log.warning('保存货架状态失败')
     return {
         'ok': True, 'reason': None, 'detail': None, 'degraded': False,
         'offers': offers,
-        'refresh_at': (payload.get('refresh_at') or payload.get('next_refresh')
-                       or payload.get('nextRefresh') or payload.get('slot_end')),
-        'base_available': bool(payload.get('base_available', payload.get('baseFree', True))),
-        'base_ready_at': payload.get('base_ready_at') or payload.get('baseCool'),
-        'gold_available': bool(payload.get('gold_available', payload.get('goldFree', False))),
+        'refresh_at': refresh_at,
+        'base_available': base_at + helpers['base_cd'] <= now,
+        'base_ready_at': base_at + helpers['base_cd'] if base_at else None,
+        'gold_available': gold_available,
+        'gold_need': gold_need,
         'save': save,
     }
 
 
 def claim_offer(user_id, index: int, now_ms: int | None = None) -> dict:
-    """领取货架上的第 ``index`` 个报价。
+    """领取货架上的第 ``index`` 个报价（拿到的是**卡包**，不是卡）。
 
-    返回 ``{'ok', 'cards': [person...], 'save', 'pack', 'degraded', 'reason'}``。
+    返回 ``{'ok', 'reason', 'pack': 'kind:N', 'cards': [], 'save', 'degraded'}``；
+    ``reason`` 可能是 ``'claimed'``（已领过）/ ``'bad-index'`` / ``'pending'``。
     降级：``game.market`` 缺失时 ``reason='pending'``。
     """
+    return _claim_market(user_id, 'claim_offer', int(index), now_ms)
+
+
+def _claim_market(user_id, name: str, index=None, now_ms=None) -> dict:
+    """市场领取类动作的统一实现（模块原地改 save，这里负责落盘）。"""
     market = module('market')
     if market is None:
         return _pending(cards=[], pack=None)
-    fn = getattr(market, 'claim_offer', None)
+    fn = getattr(market, name, None)
     if fn is None:
         result = _pending(cards=[], pack=None)
-        result['detail'] = 'game.market 没有 claim_offer 函数'
+        result['detail'] = f'game.market 没有 {name} 函数'
         return result
+    now = int(now_ms if now_ms is not None else time.time() * 1000)
     with store.with_lock(user_id):
         save = store.get_save(user_id)
+        values = {'save': save, 'data': save, 'save_state': save,
+                  'user_id': user_id, 'uid': user_id, 'now_ms': now, 'now': now}
+        if index is not None:
+            values.update({'index': int(index), 'i': int(index), 'slot': int(index)})
         try:
-            raw = _call(fn, {'save': save, 'data': save, 'state': save, 'save_state': save,
-                             'user_id': user_id, 'uid': user_id, 'index': int(index),
-                             'i': int(index), 'slot': int(index),
-                             'now_ms': now_ms if now_ms is not None else int(time.time() * 1000)})
+            raw = _call(fn, values)
         except Exception as error:
-            runtime.log.exception('领取报价失败')
+            runtime.log.exception(f'{name} 失败')
             return _failed(error, cards=[], pack=None)
         result = _normalize_claim(raw, save)
-        if result.get('save') is not None:
-            result['save'] = store.put_save(user_id, result['save'])
+        if result.get('ok'):
+            result['save'] = store.put_save(user_id, save)
         return result
 
 
 def _normalize_claim(raw, save: dict) -> dict:
-    """领取类结果统一化（市场 / 礼物共用）。"""
+    """领取类结果统一化。
+
+    注意：``game.market`` 的返回值里 ``state`` 是**货架状态**而不是存档，
+    所以这里只认 ``save`` / ``save_state``，绝不把 ``state`` 当存档写回去。
+    """
     cards = []
     provided_save = None
     pack_key = None
@@ -598,11 +672,11 @@ def _normalize_claim(raw, save: dict) -> dict:
             if isinstance(raw.get(name), (list, tuple)):
                 cards = list(raw[name])
                 break
-        for name in ('save', 'state', 'save_state'):
+        for name in ('save', 'save_state'):
             if isinstance(raw.get(name), dict):
                 provided_save = raw[name]
                 break
-        pack_key = raw.get('pack') or raw.get('pack_key')
+        pack_key = raw.get('pack') or raw.get('pack_key') or raw.get('key')
         ok = bool(raw.get('ok', True))
         reason = raw.get('reason')
     elif isinstance(raw, (list, tuple)):
@@ -618,37 +692,13 @@ def _normalize_claim(raw, save: dict) -> dict:
 
 
 def claim_base(user_id) -> dict:
-    """领取免费基础包（5 分钟冷却）。返回结构同 :func:`claim_offer`。"""
-    return _claim_simple(user_id, 'claim_base')
+    """领取免费基础包（5 分钟冷却，一次给 5 个）。返回结构同 :func:`claim_offer`。"""
+    return _claim_market(user_id, 'claim_base')
 
 
 def claim_gold(user_id) -> dict:
-    """领取等级黄金包（免费额度跟随等级里程碑）。返回结构同 :func:`claim_offer`。"""
-    return _claim_simple(user_id, 'claim_gold')
-
-
-def _claim_simple(user_id, name: str) -> dict:
-    market = module('market')
-    if market is None:
-        return _pending(cards=[], pack=None)
-    fn = getattr(market, name, None)
-    if fn is None:
-        result = _pending(cards=[], pack=None)
-        result['detail'] = f'game.market 没有 {name} 函数'
-        return result
-    with store.with_lock(user_id):
-        save = store.get_save(user_id)
-        try:
-            raw = _call(fn, {'save': save, 'data': save, 'state': save, 'save_state': save,
-                             'user_id': user_id, 'uid': user_id,
-                             'now_ms': int(time.time() * 1000)})
-        except Exception as error:
-            runtime.log.exception(f'{name} 失败')
-            return _failed(error, cards=[], pack=None)
-        result = _normalize_claim(raw, save)
-        if result.get('save') is not None:
-            result['save'] = store.put_save(user_id, result['save'])
-        return result
+    """领取等级里程碑的免费黄金名人包。返回结构同 :func:`claim_offer`。"""
+    return _claim_market(user_id, 'claim_gold')
 
 
 # ---------------------------------------------------------------------------

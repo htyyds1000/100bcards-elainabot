@@ -29,6 +29,17 @@ DRAW_DEGRADED = '（抽卡模块还在接入中，这次先用演示卡：数值
 DRAW_LEVEL_UP = '⬆️ 升到 {lv} 级了！'
 DRAW_CHEST = '🎁 升级宝箱 ×{count}（新的卡包选择已经解锁）'
 DRAW_NOTHING = '😵 这次什么都没开出来，换个卡包试试？'
+DRAW_ERROR_LOGGED = '（失败原因已经写进机器人日志）'
+TILE_OWNED = '拥有'
+TILE_CURRENT = '当前'
+TILE_CLAIMED = '已领取'
+TILE_FREE = '免费'
+CARD_NOT_OWNED = '（这张卡还不在你的收藏里）'
+FIND_EXAMPLE = '格式示例：0017252811549-0329'
+PREVIEW_NO_ID = '缺少 id 参数（示例：0017252811549-0329）'
+PREVIEW_BAD_ID = '看不懂这个编号：{value}'
+PREVIEW_BAD_AGE = 'age 参数不是整数：{value}'
+PREVIEW_NO_CARD = '这个编号算不出卡：{value}'
 
 # ---- 卡包 ----
 PACK_TITLE = '📦 卡包列表'
@@ -48,6 +59,12 @@ MARKET_CLAIMED = '已领取'
 MARKET_BASE = '免费基础包'
 MARKET_GOLD = '等级黄金包'
 MARKET_EMPTY = '这一批已经领完了，等下次刷新吧。'
+MARKET_CLAIMED = '✔️ 这个货架的报价你已经领过了。'
+MARKET_BASE_COOLDOWN = '⏳ 基础包还在冷却，5 分钟后再来～'
+MARKET_GOLD_LEVEL = '🏅 黄金包要到 {need} 级才能领（每到一个等级里程碑一次）。'
+MARKET_GOT_PACK = '📦 领到 {name} ×{count} 个，去 /抽卡 开掉吧！'
+MARKET_BAD_OFFER = '❓ 这个货架编号不对，点刷新再看看。'
+MARKET_CLAIM_FAILED = '😵 这次没领到，稍后再试一次吧。'
 
 # ---- 图鉴 ----
 BINDER_TITLE = '📚 我的图鉴'
@@ -124,7 +141,8 @@ RARITY_KEYS = ('N', 'R', 'SR', 'SSR', 'UR')
 # ---------------------------------------------------------------------------
 
 
-SHELF_LABELS = {'normal': '卡包', 'blue': '稀有', 'purple': '史诗', 'gold': '黄金'}
+#: 货架稀有度的中文短标签（沿用 packdata/rarities.json 的原版叫法）
+SHELF_LABELS = {'normal': '常见', 'blue': '稀有', 'purple': '超稀有', 'gold': '至臻'}
 
 
 def shelf_label(shelf) -> str:
@@ -224,14 +242,16 @@ def level_lines(info: dict) -> list[str]:
     charge = int(info.get('charge') or 0)
     cells = int(info.get('cells') or 10)
     lines = [LEVEL_SUMMARY.format(lv=lv, charge=charge, cells=cells),
-             '充能：' + '▰' * charge + '▱' * max(0, cells - charge)]
+             '充能：' + '●' * charge + '○' * max(0, cells - charge)]
     lines.append(LEVEL_NEXT.format(rest=max(0, cells - charge)) if charge < cells else '✨ 满格了！')
     lines.append(f"宝箱：{int(info.get('chests') or 0)} 个")
     weights = info.get('weights')
     if weights:
         shares = _share_text(weights)
-        lines.append('当前稀有度权重：' + ' '.join(
-            f'{RARITY_KEYS[i]} {shares[i]}' for i in range(min(5, len(shares)))))
+        items = [f'{RARITY_KEYS[i]} {shares[i]}' for i in range(min(5, len(shares)))]
+        lines.append('当前稀有度权重：')
+        lines.append(' · '.join(items[:3]))
+        lines.append(' · '.join(items[3:]))
     if info.get('degraded'):
         lines.append(LEVEL_PENDING)
     return lines

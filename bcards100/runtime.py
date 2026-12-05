@@ -256,7 +256,7 @@ def _local_ensure_config() -> dict:
     current = _local_read_config()
     if current:
         return current
-    lines: list[str] = ['# 1000亿分之一 插件配置（框架外自测生成；字段说明见 runtime.DEFAULT_CONFIG）']
+    lines: list[str] = ['# 1000亿分之一 插件配置（首次加载时自动生成，可直接改；字段说明见 runtime.DEFAULT_CONFIG）']
     _render_yaml_lines(lines, DEFAULT_CONFIG, CONFIG_COMMENTS)
     try:
         with open(path, 'w', encoding='utf-8') as fp:

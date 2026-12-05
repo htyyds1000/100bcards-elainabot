@@ -162,7 +162,7 @@ def _js_number(value) -> float:
     return float('nan')
 
 
-def _num(value) -> float:
+def _num(value) -> int | float:
     """JS 的 `value || 0` 再保证是数字（NaN / undefined / null 都当 0）。
 
     原版是 `const value=track.value(stats)||0`，之后只做数字比较；存档里的计数器
@@ -226,13 +226,16 @@ def stats_of(save: dict) -> dict:
 
     counters = trophy_counters(save)
     for key in COUNTER_KEYS:
-        stats[key] = counters.get(key)
+        # 原版 `tn(key)` = `save.trophy.n[key] ?? 0`
+        stats[key] = counters[key] if key in counters else 0
     trophy = save.get('trophy')
     trophy = trophy if isinstance(trophy, dict) else {}
     stats['kinds'] = _count(trophy.get('kinds'))
     stats['favorites'] = _count(save.get('favorites'))
     stats['pastLives'] = _count(save.get('pastLives'))
     stats['nameOverrides'] = _count(save.get('nameOverrides'))
+    # 原版 `trophyStats()` 的 s 里也有 total:0，真正的值由 `trophyStates()` 之后再填
+    stats['total'] = 0
     return stats
 
 
@@ -437,9 +440,7 @@ def trophies(save: dict) -> dict:
             'ratio': state.get('ratio'),
             'grade': grade_of(level) if state.get('reached') else -1,
             'retired': bool(state.get('retired')),
-            'goal': goal_text({'id': state.get('id'), 'name': state.get('name'),
-                               'goal_template': state.get('goal_template', '')},
-                              state.get('target')),
+            'goal': state.get('goal'),
         })
     info = summary(save)
     return {'items': items, 'done': info.get('done', 0), 'total': info.get('total', 0),
