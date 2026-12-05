@@ -117,22 +117,45 @@ def _from_text(text: str) -> dict:
     raw = text.strip()
     if not raw:
         raise ValueError('存档文本为空')
+    parsed = None
+    try:
+        parsed = json.loads(raw)
+    except Exception:
+        parsed = None
+    if parsed is not None and not isinstance(parsed, dict):
+        raise ValueError('存档文本不是 JSON 对象')
     if save_module is not None and hasattr(save_module, 'import_save'):
         try:
             data = save_module.import_save(raw)
             if isinstance(data, dict):
+                # 非 JSON 的文本被 import_save 兜成空档时，要当成"认不出来"报错，
+                # 否则用户会以为导入成功、结果存档被清空。
+                if parsed is None and _looks_empty(data):
+                    raise ValueError('存档文本无法识别（不是 JSON，也没解析出任何卡）')
                 return _normalize(data)
         except ValueError:
             raise
         except Exception as error:
             _warn_once('import', f'game.save.import_save() 失败，改用 JSON 解析: {error}')
-    try:
-        data = json.loads(raw)
-    except Exception as error:
-        raise ValueError(f'存档文本不是合法 JSON：{error}') from error
-    if not isinstance(data, dict):
-        raise ValueError('存档文本不是 JSON 对象')
-    return _normalize(data)
+    if parsed is None:
+        raise ValueError('存档文本不是合法 JSON')
+    return _normalize(parsed)
+
+
+def _looks_empty(data: dict) -> bool:
+    """判断一份存档是不是"全新空档"（没有卡、没有消耗、没有额外卡包）。"""
+    keys = data.get('keys')
+    if isinstance(keys, list) and keys:
+        return False
+    cards = data.get('cards')
+    if isinstance(cards, dict) and cards:
+        return False
+    if int(data.get('draws') or 0) > 0:
+        return False
+    packs = data.get('packs')
+    if isinstance(packs, dict) and len(packs) > 1:
+        return False
+    return True
 
 
 class SaveStore:
@@ -236,7 +259,7 @@ class SaveStore:
                 data = self._decode(key, row[0])
                 if data is not None:
                     return _normalize(data)
-            data = _fresh_save()
+            data = _normalize(_fresh_save())
             self._write(key, data)
             return data
 

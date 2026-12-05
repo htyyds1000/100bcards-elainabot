@@ -89,6 +89,7 @@ EXPORT_FAILED = '导出失败了，稍后再试一次吧。'
 IMPORT_OK = '✅ 存档导入成功：现在有 {total} 张卡。'
 IMPORT_USAGE = '用法：/导入 存档文本'
 IMPORT_FAILED = '❌ 导入失败：{reason}'
+RESET_TITLE = '♻️ 存档已重置'
 RESET_OK = '♻️ 存档已重置，一切从头开始。'
 SETTINGS_TITLE = '⚙️ 设置'
 SETTINGS_HINT = '点按钮切换开关，或者直接改 data/config.yaml。'
@@ -109,7 +110,7 @@ HELP_LINES = [
     '/导出 /导入 存档互通',
     '/设置 插件设置',
 ]
-HELP_FOOTER = f'{BRAND} · {SOURCE} · {COPYRIGHT}'
+HELP_FOOTER = f'{BRAND} · {COPYRIGHT}'
 HELP_CHANNEL_TIP = '群里 @我 发指令，单聊直接发也可以～'
 
 #: 按钮数据前缀
@@ -142,7 +143,17 @@ def rarity_label(tier) -> str:
 
 
 def serial_of(person: dict) -> str:
-    """卡牌编号（11 位人物编号 - 4 位月龄）。"""
+    """卡牌编号（人物编号 - 4 位月龄）。
+
+    直接复用卡面绘制模块的 ``card_serial``，保证"消息里的编号"和"卡面上印的编号"
+    永远一致；绘图模块不可用时退回同样的格式化逻辑。
+    """
+    try:
+        from ..render import card_image
+
+        return card_image.card_serial(person)
+    except Exception:
+        pass
     try:
         return f"{int(person['id']):011d}-{int(person['age']):04d}"
     except (KeyError, TypeError, ValueError):

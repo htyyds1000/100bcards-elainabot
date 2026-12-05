@@ -33,6 +33,9 @@ PLUGIN_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), '..'))
 MIN_IMAGE_BYTES = 20 * 1024
 
 DEFAULT_COMMANDS = ('/帮助', '/抽卡', '/市场', '/图鉴')
+#: 这些指令必须以"图片 > 20KB"的形态交付（验收标准）
+IMAGE_REQUIRED = ('/帮助', '/抽卡', '/市场', '/图鉴', '/卡包', '/奖杯', '/等级', '/我的',
+                  '/设置', '/分享', '/查卡', 'bc:draw', 'bc:market', 'bc:binder')
 
 
 # ---------------------------------------------------------------------------
@@ -215,6 +218,8 @@ async def run_one(command: str, uid: str, *, interaction: bool = False) -> dict:
     label = re.sub(r'[^0-9A-Za-z\u4e00-\u9fff]+', '_', command).strip('_')[:24] or 'cmd'
     paths = save_images(event, label)
     big = [payload for payload in event.images if len(payload) > MIN_IMAGE_BYTES]
+    text_replies = [item for item in event.replies if (item.get('content') or '').strip()]
+    requires_image = any(command.startswith(prefix) for prefix in IMAGE_REQUIRED)
     report = {
         'command': command,
         'uid': uid,
@@ -229,7 +234,10 @@ async def run_one(command: str, uid: str, *, interaction: bool = False) -> dict:
         'files': len(event.files),
         'paths': paths,
         'describe': describe(event),
-        'passed': bool(event.images) and bool(big),
+        'text_replies': len(text_replies),
+        'requires_image': requires_image,
+        # 验收口径：需要出图的指令必须有大图；纯文字指令（导出/导入/切换卡包）有明确回复即可
+        'passed': bool(big) if requires_image else (bool(big) or bool(text_replies)),
     }
     if interaction and event.callback_code is None:
         report['passed'] = False
@@ -281,6 +289,8 @@ async def main_async(args) -> int:
             print(f'          → {path}')
         if report['images'] and not report['big_images']:
             print(f'          ⚠️ 图片都没超过 {MIN_IMAGE_BYTES // 1024}KB，可能是降级空图')
+        if not report['images'] and not report['requires_image']:
+            print('          （纯文字指令，不要求出图）')
         print()
 
     print(f'合计：{len(targets)} 条，失败 {failures} 条')

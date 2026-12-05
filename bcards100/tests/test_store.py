@@ -115,17 +115,29 @@ def test_concurrent_writes_are_serialized(data_dir):
     assert store.get_save('u-8').get('draws') == rounds * threads
 
 
-def test_lock_is_per_user(data_dir):
-    """不同用户可以并行（锁不互相阻塞），同一用户重入安全。"""
+def test_lock_reentrant_and_per_user(data_dir):
+    """同一用户的锁可重入；不同用户的锁互不阻塞。"""
     with store.with_lock('a'):
-        with store.with_lock('a'):
+        with store.with_lock('a'):  # 重入不自杀
             pass
-        acquired = []
-        thread = threading.Thread(target=lambda: (
-            store.with_lock.__self__ if False else acquired.append(1)))
-        thread.start()
-        thread.join()
-    assert acquired == [1]
+    # b 的锁和 a 无关：a 被别人持有的时候，b 仍然能立刻拿到
+    holding = threading.Event()
+    release = threading.Event()
+
+    def hold_a():
+        with store.with_lock('a'):
+            holding.set()
+            release.wait(5)
+
+    thread = threading.Thread(target=hold_a)
+    thread.start()
+    assert holding.wait(5)
+    try:
+        with store.with_lock('b'):
+            pass
+    finally:
+        release.set()
+        thread.join(5)
 
 
 def test_stats_reports_schema(data_dir):

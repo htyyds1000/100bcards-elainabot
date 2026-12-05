@@ -852,12 +852,20 @@ def _normalize_binder(raw, tier_index, page, size):
             continue
         entries.append({'person': person, 'collectIndex': collect_index})
     total = int(raw.get('total')) if isinstance(raw, dict) and raw.get('total') is not None else len(entries)
-    pages = max(1, (total + size - 1) // size)
+    pages = int(raw.get('pages') or 0) if isinstance(raw, dict) else 0
+    if pages <= 0:
+        pages = max(1, (total + size - 1) // size)
+    # 模块返回的 page 才是裁剪过的真实页码；没有就用请求值
+    current_page = raw.get('page') if isinstance(raw, dict) else None
+    try:
+        current_page = int(current_page)
+    except (TypeError, ValueError):
+        current_page = int(page or 0)
+    current_page = max(0, min(pages - 1, current_page))
     counts = raw.get('counts') if isinstance(raw, dict) else None
     return {'ok': True, 'reason': None, 'detail': None,
-            'entries': entries, 'total': total, 'page': int(page or 0),
-            'pages': int(raw.get('pages') or pages) if isinstance(raw, dict) else pages,
-            'tier': tier_index, 'counts': counts}
+            'entries': entries, 'total': total, 'page': current_page,
+            'pages': pages, 'tier': tier_index, 'counts': counts}
 
 
 def trophies(user_id) -> dict:
@@ -1159,7 +1167,13 @@ def find_card(user_id, serial_or_uid) -> dict:
 
 
 def _serial_of(person: dict) -> str:
-    """卡牌编号（与卡面一致：11 位人物编号 - 4 位月龄）。"""
+    """卡牌编号（与卡面完全一致：复用 ``render.card_image.card_serial``）。"""
+    try:
+        from ..render import card_image
+
+        return card_image.card_serial(person)
+    except Exception:
+        pass
     try:
         return f"{int(person['id']):011d}-{int(person['age']):04d}"
     except (KeyError, TypeError, ValueError):
@@ -1177,7 +1191,9 @@ def card_fields(person: dict) -> dict:
         'key': person_key_of(person),
         'name': person.get('name'),
         'tier': int(person.get('tier') or 0),
-        'rarity': rarity.get('short') or rarity.get('key'),
+        'rarity': rarity.get('key'),
+        'rarity_label': rarity.get('label'),
+        'rarity_short': rarity.get('short'),
         'score': person.get('score'),
         'role': person.get('role'),
         'age': person.get('age'),

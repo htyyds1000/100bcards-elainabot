@@ -437,6 +437,35 @@ def _patch_career_fit() -> None:
 _patch_career_fit()
 
 
+def _patch_v8_shuffle() -> None:
+    """兜底 shim：`attributes.v8_shuffle`（复刻 V8 `sort(()=>rng()-0.5)`）在**长列表**
+    的 run 合并路径上偶尔会把内部 `temp` 的 0 写回数组（约 0.05% 的随机序列），
+    结果不再是输入的一个排列——`gift_build` 拿到 0 就会 `TypeError`。
+
+    本模块不改别人的文件，只在导入时包一层：结果不是排列时退回"保持原顺序"
+    （对方模块自己文档里写明的降级行为），这样抽卡不会因为偶发畸形洗牌直接崩。
+
+    复现（不装 shim 时）：``random_for(7000195, 0x91F70000)`` 之后
+    ``v8_shuffle(attributes._gift_candidates()['talents'], rng)`` 的前几项会变成 0。
+    """
+    original = getattr(attributes, 'v8_shuffle', None)
+    if original is None or getattr(original, '_packs_wrapped', False):
+        return
+
+    def safe_v8_shuffle(items, rng):
+        data_in = list(items)
+        out = original(data_in, rng)
+        if len(out) == len(data_in) and sorted(map(id, out)) == sorted(map(id, data_in)):
+            return out
+        return data_in
+
+    safe_v8_shuffle._packs_wrapped = True
+    attributes.v8_shuffle = safe_v8_shuffle
+
+
+_patch_v8_shuffle()
+
+
 def _is_owned(owned, person: dict) -> bool:
     return bool(owned) and identity.person_key(person) in owned
 

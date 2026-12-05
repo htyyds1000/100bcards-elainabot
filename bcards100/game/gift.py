@@ -289,7 +289,7 @@ def _open_image(image):
         return image.convert('RGB')
     if isinstance(image, (bytes, bytearray, memoryview)):
         return Image.open(io.BytesIO(bytes(image))).convert('RGB')
-    if isinstance(image, (str, bytes, os.PathLike)):
+    if isinstance(image, (str, os.PathLike)):
         return Image.open(image).convert('RGB')
     if hasattr(image, 'read'):
         return Image.open(image).convert('RGB')
@@ -308,6 +308,9 @@ def read_gift_picture(image) -> str | None:
          外框 56 个采样点里至少 52 个是暗的；
       6. 前 125 格按 `<128` 判 0/1，`fromBits` 成码，再 `decode` 验一次，
          通过就返回（否则继续找下一个连通域）。
+
+    注意返回值和原版一样是 `fromBits()` 的结果——**25 个字符、不带连字符**
+    （`decode()` 对两种写法都认）。
     """
     img = _open_image(image)
     width0, height0 = img.size

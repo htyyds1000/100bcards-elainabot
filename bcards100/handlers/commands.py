@@ -501,9 +501,11 @@ async def act_toggle_setting(event, path: str):
     if path.startswith('render.'):
         await apply_render_settings(config)
     lines = texts.settings_lines(config, await _run(api.module_ready),
-                                 await _run(_store_stats()), await _run(service.cache_stats))
-    await event.reply('\n'.join([texts.SETTINGS_TITLE] + lines),
-                      buttons=buttons.settings_menu(config))
+                                 await _run(_store_stats), await _run(service.cache_stats))
+    image = await _notice(texts.SETTINGS_TITLE, lines)
+    await _send(event, image=image, caption=texts.SETTINGS_TITLE,
+                body='\n'.join([texts.SETTINGS_TITLE] + lines),
+                buttons_rows=buttons.settings_menu(config))
 
 
 async def act_reset(event):
@@ -511,7 +513,9 @@ async def act_reset(event):
     result = await _run(api.reset, _uid(event))
     if not result.get('ok'):
         return await event.reply(texts.ERROR_GENERIC, buttons=buttons.main_menu())
-    await event.reply(texts.RESET_OK, buttons=buttons.main_menu())
+    image = await _notice(texts.RESET_TITLE, [texts.RESET_OK])
+    await _send(event, image=image, caption=texts.RESET_TITLE, body=texts.RESET_OK,
+                buttons_rows=buttons.main_menu())
 
 
 def _store_stats() -> dict:

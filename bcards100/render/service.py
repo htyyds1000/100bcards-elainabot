@@ -477,10 +477,18 @@ def ui_font(size: int, bold: bool = True):
     return fonts.font(max(6, int(size)), 'bold' if bold else 'regular').cjk
 
 
+#: 变体选择符（VS15/VS16）：系统字体常把它们画成"豆腐块"，提示图里直接丢掉
+_VARIATION_SELECTORS = {'\ufe0e', '\ufe0f'}
+
+
+def _clean_ui_text(text) -> str:
+    return ''.join(char for char in str(text) if char not in _VARIATION_SELECTORS)
+
+
 def ui_text_width(text: str, size: int, bold: bool = True) -> float:
     """提示图文字的像素宽度。"""
     font = ui_font(size, bold)
-    return sum(font.getlength(char) for char in str(text))
+    return sum(font.getlength(char) for char in _clean_ui_text(text))
 
 
 def draw_ui_text(draw, xy, text, size: int, fill, anchor: str = 'la', bold: bool = True) -> float:
@@ -488,7 +496,7 @@ def draw_ui_text(draw, xy, text, size: int, fill, anchor: str = 'la', bold: bool
 
     anchor：``la`` 左对齐 / ``ma`` 居中 / ``ra`` 右对齐。
     """
-    content = str(text)
+    content = _clean_ui_text(text)
     if not content:
         return 0.0
     font = ui_font(size, bold)

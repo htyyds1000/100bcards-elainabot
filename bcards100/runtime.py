@@ -78,13 +78,38 @@ _local_logger: logging.Logger | None = None
 # ---------------------------------------------------------------------------
 
 
+PLUGIN_NAME = os.path.basename(PLUGIN_DIR)
+_cached_ctx = None
+
+
+def set_ctx(value) -> None:
+    """手动指定上下文（自测工具 / 单测用）。"""
+    global _cached_ctx
+    _cached_ctx = value
+
+
 def ctx():
-    """当前插件的 ``PluginContext``；框架外运行时返回 ``None``。"""
+    """当前插件的 ``PluginContext``；框架外运行时返回 ``None``。
+
+    注意：框架在插件加载结束后会把 ``core.plugin.context.ctx`` 置回 ``None``，
+    所以这里在第一次拿到"属于自己的上下文"时就缓存下来 —— 否则运行期
+    （handler 真正执行的时候）会拿不到 ``ctx.log`` / ``data_dir``。
+    """
+    global _cached_ctx
     try:
         from core.plugin import context as plugin_context
     except Exception:  # 没有框架源码（极端情况）
-        return None
-    return getattr(plugin_context, 'ctx', None)
+        return _cached_ctx
+    current = getattr(plugin_context, 'ctx', None)
+    if current is not None:
+        name = getattr(current, 'name', '') or ''
+        root = os.path.abspath(getattr(current, '_root_dir', '') or '')
+        # 只认本插件的上下文（多插件依次加载时不要抢别人的）
+        if name == PLUGIN_NAME or root == PLUGIN_DIR:
+            _cached_ctx = current
+            return current
+        return _cached_ctx
+    return _cached_ctx
 
 
 def get_logger():

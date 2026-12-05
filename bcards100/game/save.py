@@ -18,9 +18,10 @@
   1. `wishHistory` 缺失时用近 99 张卡的愿望补齐；
   2. `urPity` 坏值时按"是否已拥有 UR"重算；
   3. `pending` 的戏剧值校验（`dramaScore(person) < requiredDrama(drama)` 就把待开卡包退回队列）。
-这三处由 `load_person` / `drama_score` 两个**可注入的钩子**提供（默认从
-`game.identity`/`game.wishes` 懒加载；`drama_score` 目前还没有对应的移植模块）。
-钩子缺失时按"没有人物信息"降级处理，具体见各函数注释。
+这三处由 `load_person` / `drama_score` 两个**可注入的钩子**提供，默认懒加载
+（`game.identity.load_person` / `game.packs.drama_score`；愿望改写直接用 `game.wishes`）。
+钩子缺失时按"没有人物信息"降级处理，具体见各函数注释——这样在 `abilities.py` 之类
+还没就绪的中间态下，本模块也不会因为 import 失败而整体不可用。
 """
 
 from __future__ import annotations
@@ -31,6 +32,9 @@ import random as _random
 import re
 
 from . import data
+# "id 是否受支持"这条规则礼物码解码也要用，只在 gift.py 里定义一份，这里直接复用
+from .gift import supported_person_id
+from .rng import to_i32
 
 MASK32 = 0xFFFFFFFF
 
@@ -79,11 +83,6 @@ RETIRED_HISTORICAL_IDS = frozenset({
 # ---------------------------------------------------------------------------
 # 基础校验（原版 8108~8160 行那批小函数）
 # ---------------------------------------------------------------------------
-
-
-def supported_person_id(person_id) -> bool:
-    """原版 `supportedPersonId`：1…TOTAL 的普通 id，外加巴菲特那张特例卡。"""
-    return person_id == BUFFETT_ID or (isinstance(person_id, int) and 1 <= person_id <= data.TOTAL)
 
 
 def valid_key(key) -> bool:
@@ -179,14 +178,8 @@ def _is_safe_integer(value) -> bool:
     return _is_integer(value) and abs(int(value)) <= 9007199254740991
 
 
-def _int(value) -> int:
-    return int(value)
-
-
 def _js_to_int32(value) -> int:
     """JS 的 `value | 0`：字符串/布尔/null 也按 ToInt32 规则算。"""
-    from .rng import to_i32
-
     if isinstance(value, bool):
         return 1 if value else 0
     if isinstance(value, int):
@@ -480,8 +473,12 @@ def _default_available_wish():
 
 
 def _default_drama_score():
-    """`dramaScore` 还没有移植模块（属于抽卡/人物那摊），默认没有。"""
-    return None
+    """`dramaScore` 在 `game/packs.py`（抽卡那摊）里，懒加载，拿不到就当没有。"""
+    try:
+        from .packs import drama_score
+    except Exception:          # 抽卡模块还没合进来时不要炸
+        return None
+    return drama_score
 
 
 def normalize(raw, rng=None, *, load_person=None, apply_wish=None,
@@ -666,10 +663,9 @@ def normalize(raw, rng=None, *, load_person=None, apply_wish=None,
         person = apply_wish(load_person(pending['cards'][0]), pending.get('wishId')) \
             if apply_wish else load_person(pending['cards'][0])
         person = available_wish(person, set(wish_history))
-        pending['wishId'] = person.get('wishId')
+        pending['wishId'] = person.get('wishId', _MISSING)
         if pending.get('rest') is _MISSING and pack_cards(pending['pack']) <= 1:
-            del pending['rest']
-            pending['rest'] = []
+            pending['rest'] = []          # 原版这里就是 `pending.rest=[]`
         if (not pack_kind(pending['pack']).get('famous')
                 and drama_score(person) < required_drama(drama)
                 and not pending.get('rest')):
@@ -706,9 +702,20 @@ def normalize(raw, rng=None, *, load_person=None, apply_wish=None,
     })
 
 
+def _json_safe(value):
+    """`JSON.stringify` 会把 NaN/Infinity 写成 `null`，Python 会直接报错，这里对齐。"""
+    if isinstance(value, float) and not math.isfinite(value):
+        return None
+    if isinstance(value, dict):
+        return {key: _json_safe(item) for key, item in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_json_safe(item) for item in value]
+    return value
+
+
 def export_save(save: dict) -> str:
     """= 原版 `storeSave()`：把存档写成 JSON 文本（紧凑格式，键名与原版一致）。"""
-    return json.dumps(save, ensure_ascii=False, separators=(',', ':'), allow_nan=False)
+    return json.dumps(_json_safe(save), ensure_ascii=False, separators=(',', ':'))
 
 
 def import_save(text: str, rng=None, **hooks) -> dict:

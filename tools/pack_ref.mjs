@@ -173,6 +173,7 @@ const api = {
   seed: (n) => { nextU32 = mulberry32(n); return n; },
   prng: (n) => { const out = []; for (let i = 0; i < n; i++) out.push(nextU32()); return out; },
   reset: () => resetSave(),
+  setlevel: (lv) => { save.level.lv = lv; save.level.charge = 0; R.applyLevel(); return lv; },
   // 单次 drawFromPack（不记账），用于逐步对比随机数消耗
   draw: (key) => {
     const got = R.drawFromPack(key);
