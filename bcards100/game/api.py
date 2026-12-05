@@ -975,13 +975,19 @@ def _normalize_trophies(raw):
         target = entry.get('target')
         track = str(entry.get('track') or entry.get('key') or entry.get('name') or '')
         items.append({
+            'id': entry.get('id') or track,
             'track': track,
             'name': str(entry.get('name') or entry.get('title') or track),
             'level': level,
+            'reached': int(entry.get('reached') or level),
             'value': count,
             'target': int(target) if isinstance(target, (int, float)) else None,
             'done': bool(entry.get('done') or (isinstance(target, (int, float))
                                                and count >= target)),
+            # 目标文案（原版 `goal(n)` 渲染结果，例如「拥有 50 张 R」）
+            'goal': entry.get('goal'),
+            'grade': entry.get('grade'),
+            'retired': bool(entry.get('retired')),
         })
     return items
 
