@@ -126,7 +126,8 @@ HELP_LINES = [
     '/导出 /导入 存档互通',
     '/设置 插件设置',
 ]
-HELP_FOOTER = f'{BRAND} · {COPYRIGHT}'
+COPYRIGHT = ''  # 需要时可填一行署名，留空则不显示
+HELP_FOOTER = f'{BRAND} · {COPYRIGHT}'.strip(' ·')
 HELP_CHANNEL_TIP = '群里 @我 发指令，单聊直接发也可以～'
 
 #: 按钮数据前缀

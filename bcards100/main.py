@@ -36,7 +36,8 @@ __plugin_meta__ = {
 ctx = plugin_context.ctx
 
 # ---- 显式导入处理器（框架只执行入口文件，子模块必须在这里导入）----
-from .handlers import commands, interactions, share, web  # noqa: E402,F401
+from . import handlers  # noqa: E402,F401  （包内 __init__ 统一注册所有 handler）
+from .handlers import web  # noqa: E402  （Web 预览页的注册/注销）
 from .game import api as game_api  # noqa: E402
 from .game import store as save_store  # noqa: E402
 from .render import service as render_service  # noqa: E402
