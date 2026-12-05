@@ -43,8 +43,20 @@ ctx = plugin_context.ctx
 # 这里主动清掉自身子模块，保证每次 reload 都重新注册。
 import sys as _sys  # noqa: E402
 
-for _name in [m for m in list(_sys.modules) if m.startswith(__name__ + '.')]:
+_pkg = __name__
+if not hasattr(_sys.modules.get(_pkg), '__path__'):      # __name__ 是 ...main 时取包名
+    _pkg = _pkg.rsplit('.', 1)[0]
+_self_name = __name__
+for _name in [m for m in list(_sys.modules)
+              if m.startswith(_pkg + '.') and m != _self_name]:
     del _sys.modules[_name]
+# `from . import handlers` 会先查父包上的同名属性；属性还在就不会重新导入，
+# 所以必须把父包里缓存的子模块属性一起删掉。
+_parent = _sys.modules.get(_pkg)
+if _parent is not None:
+    for _attr in ('handlers', 'game', 'render', 'runtime'):
+        if hasattr(_parent, _attr):
+            delattr(_parent, _attr)
 
 # ---- 显式导入处理器（框架只执行入口文件，子模块必须在这里导入）----
 try:
