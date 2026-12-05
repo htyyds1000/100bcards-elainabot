@@ -372,6 +372,15 @@ def render_pack_png(pack_key: str) -> bytes:
     否则用稀有度配色 + 卡包名画一张纯色卡片。
     等卡包绘图模块（``render/pack_image.py``）就绪后替换内部实现，接口不变。
     """
+    # 优先使用原版卡包美术（render/pack_image.py，1:1 移植 paintLabel）
+    try:
+        from .pack_image import render_pack as _render_pack
+        png = _render_pack(pack_key)
+        if png:
+            return png
+    except Exception:
+        pass  # 卡包美术不可用时走下面的占位实现
+
     name = (game_data.PACK_KINDS.get(pack_key) or {}).get('name') or str(pack_key)
     shelf = (game_data.PACK_KINDS.get(pack_key) or {}).get('shelf') or 'normal'
     key = f'pack:{pack_key}'
