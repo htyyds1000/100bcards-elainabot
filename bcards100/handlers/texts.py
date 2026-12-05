@@ -9,7 +9,6 @@
 from __future__ import annotations
 
 BRAND = '1000亿分之一'
-COPYRIGHT = '内容版权归 100bcards.com'
 SOURCE = '移植自 eric-thy/100bcards（MIT）'
 
 # ---- 通用 ----

@@ -81,13 +81,3 @@ python3 tools/px_check.py --count 800
 ```
 
 `tools/ref_harness.mjs` 用 Node 加载原版 `game_original.js`（DOM 全 stub）导出真值，是全部校验的基准。
-
-## 许可与声明
-
-- **代码**（Python 移植、渲染实现、插件）以 MIT 许可发布，见 `LICENSE`。
-- **游戏内容**（历史人物资料、文本、数值设定、卡面美术设定）来自 [100bcards.com](https://100bcards.com/)
-  与原仓库 [eric-thy/100bcards](https://github.com/eric-thy/100bcards)，**版权归原作者**，不在 MIT 范围内，
-  本仓库仅作个人学习与非商业用途。详见 `NOTICE.md`。
-- 内嵌字体 `assets/fonts/archive*.otf` 来自原仓库的页面内嵌字体子集（原仓库以 MIT 发布代码），
-  仅用于复刻卡面排版。
-- 本项目与任何机构无关；人物资料、数值、概率均为游戏设定，仅供娱乐。

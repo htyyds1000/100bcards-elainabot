@@ -629,7 +629,7 @@ def render_tiles_png(title: str, tiles, *, width: int | None = None, cols: int =
     """把若干"小卡"排成网格图（图鉴、市场货架、抽卡结果都用它）。
 
     ``tiles`` 每项是 dict：``{'person': 卡数据|None, 'title': 主标题, 'sub': 副标题,
-    'note': 角标, 'tier': 稀有度索引}``。
+    'note': 右下角角标, 'tier': 稀有度索引}``。
     """
     out_width = _clamp_width(width, int(settings()['card_width']))
     tile_list = [dict(item) for item in list(tiles or [])[:_TILE_LIMIT]]
@@ -707,8 +707,9 @@ def render_tiles_png(title: str, tiles, *, width: int | None = None, cols: int =
                              (70, 58, 68), 'la')
             note = tile.get('note')
             if note:
-                draw_ui_text(draw, (x + tile_w - 8, ty), str(note)[:10], sub_size,
-                             card_image.BRONZE, 'ra')
+                # 收藏序号放在卡片右下角，与卡面保持一致
+                draw_ui_text(draw, (x + tile_w - 8, y + tile_h - sub_size * 1.9),
+                             str(note)[:10], sub_size, card_image.BRONZE, 'ra')
         if footer:
             draw_ui_text(draw, (pad, height - footer_h * 0.75), footer, foot_size,
                          '#cfc4b2', 'la')

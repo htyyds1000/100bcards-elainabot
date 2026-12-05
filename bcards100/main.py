@@ -27,7 +27,6 @@ __plugin_meta__ = {
         '把 1000亿分之一（1 in 100 Billion）卡牌玩法搬进 QQ：'
         '抽卡、卡包、15 分钟市场、图鉴、奖杯、等级、礼物码与分享卡，'
         '卡面用 Pillow 逐像素复刻原版。'
-        '内容版权归 100bcards.com。'
     ),
     'github': 'https://github.com/eric-thy/100bcards',
     'license': 'MIT',
