@@ -649,7 +649,7 @@ def render_tiles_png(title: str, tiles, *, width: int | None = None, cols: int =
 
         image = Image.new('RGBA', (out_width, height), (0xF6, 0xF3, 0xEC, 0xFF))
         draw = ImageDraw.Draw(image)
-        draw_ui_text(draw, (pad, int(title_size * 0.5)), title, title_size, '#f3ead9', 'la')
+        draw_ui_text(draw, (pad, int(title_size * 0.5)), title, title_size, '#221b25', 'la')
 
         for index, tile in enumerate(tile_list):
             row, col = divmod(index, cols)
