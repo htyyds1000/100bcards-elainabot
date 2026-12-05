@@ -1,0 +1,314 @@
+"""插件运行时辅助：上下文、配置、数据目录与日志代理。
+
+框架加载插件前会把 ``core.plugin.context.ctx`` 设成本插件的 ``PluginContext``。
+在没有框架的环境里（``tools/dev_run.py``、pytest、``python3 -c "import plugins.bcards100.main"``）
+``ctx`` 为 ``None``，本模块会自动退化成"直连插件目录 ``data/``"的本地模式：
+配置照样能读能写（默认值 + 中文注释），日志落到标准 ``logging``，
+因此插件的任何模块都可以在框架外被导入和测试。
+"""
+
+from __future__ import annotations
+
+import logging
+import os
+import threading
+import time
+from copy import deepcopy
+
+PLUGIN_DIR = os.path.dirname(os.path.abspath(__file__))
+DEFAULT_DATA_DIR = os.path.join(PLUGIN_DIR, 'data')
+
+#: 默认配置（与 ``data/config.yaml`` 一一对应；ensure_config 只补顶层键，
+#: 嵌套缺失键由 :func:`config` 在内存里补齐，不会改写用户已有的值）
+DEFAULT_CONFIG = {
+    'enabled': True,
+    'render': {
+        'card_width': 760,
+        'share_width': 600,
+        'show_collect_index': True,
+        'show_level': False,
+        'talent_rows': 0,
+        'cache_mb': 64,
+    },
+    'gameplay': {
+        'base_pack_size': 5,
+        'market_refresh_hint': True,
+    },
+    'gift': {
+        'daily_limit': 3,
+    },
+    'owner_only_admin': True,
+}
+
+#: ``config.yaml`` 的中文字段注释（写盘时使用，框架的 save_config 支持嵌套写法）
+CONFIG_COMMENTS = {
+    'enabled': '插件总开关；false 时所有指令只回复维护提示',
+    'render': {
+        '__desc__': '渲染设置',
+        'card_width': '卡面渲染宽度（像素），建议 640 / 760 / 900 / 1080',
+        'share_width': '分享卡宽度（像素），原版 600',
+        'show_collect_index': '卡面是否显示收藏序号（同人同月龄只算一张）',
+        'show_level': '卡面是否显示等级标记',
+        'talent_rows': '天赋最多显示几行，0 表示不限制',
+        'cache_mb': '图片缓存上限（MB），同时约束内存与磁盘缓存',
+    },
+    'gameplay': {
+        '__desc__': '玩法设置',
+        'base_pack_size': '一次 /抽卡 连开几个基础包（1~5），0 表示按卡包自带张数',
+        'market_refresh_hint': '市场消息里是否提示下次刷新倒计时',
+    },
+    'gift': {
+        '__desc__': '礼物设置',
+        'daily_limit': '每人每天最多领取几份礼物（原版 3）',
+    },
+    'owner_only_admin': '/设置 /导出 等管理指令是否仅机器人主人可用',
+}
+
+_LOCAL_LOGGER_NAME = 'plugin.bcards100'
+_config_lock = threading.RLock()
+_config_cache: dict | None = None
+_config_ts = 0.0
+_CONFIG_TTL = 3.0  # 秒：配置读取缓存，避免每条指令都读盘
+_data_dir_override: str | None = None
+_local_logger: logging.Logger | None = None
+
+
+# ---------------------------------------------------------------------------
+# 上下文
+# ---------------------------------------------------------------------------
+
+
+def ctx():
+    """当前插件的 ``PluginContext``；框架外运行时返回 ``None``。"""
+    try:
+        from core.plugin import context as plugin_context
+    except Exception:  # 没有框架源码（极端情况）
+        return None
+    return getattr(plugin_context, 'ctx', None)
+
+
+def get_logger():
+    """框架内返回 ``ctx.log``，框架外返回本模块的 ``logging`` 记录器。"""
+    global _local_logger
+    current = ctx()
+    logger = getattr(current, 'log', None) if current is not None else None
+    if logger is not None:
+        return logger
+    if _local_logger is None:
+        logger = logging.getLogger(_LOCAL_LOGGER_NAME)
+        if not logger.handlers:
+            handler = logging.StreamHandler()
+            handler.setFormatter(logging.Formatter('[%(levelname)s] %(name)s: %(message)s'))
+            logger.addHandler(handler)
+            logger.setLevel(logging.INFO)
+            logger.propagate = False
+        _local_logger = logger
+    return _local_logger
+
+
+class _LogProxy:
+    """``runtime.log.info(...)`` 永远可用，内部自动在 ctx.log / logging 之间切换。"""
+
+    __slots__ = ()
+
+    def __getattr__(self, item):
+        return getattr(get_logger(), item)
+
+
+log = _LogProxy()
+
+
+# ---------------------------------------------------------------------------
+# 数据目录
+# ---------------------------------------------------------------------------
+
+
+def set_data_dir(path) -> None:
+    """覆盖数据目录（测试与 dev 工具用；默认是插件目录下的 ``data/``）。"""
+    global _data_dir_override, _config_cache, _config_ts
+    with _config_lock:
+        _data_dir_override = os.path.abspath(str(path)) if path else None
+        _config_cache = None
+        _config_ts = 0.0
+
+
+def data_dir() -> str:
+    """数据目录的绝对路径，并保证它存在。"""
+    if _data_dir_override:
+        path = _data_dir_override
+    else:
+        current = ctx()
+        path = getattr(current, 'data_dir', None) or DEFAULT_DATA_DIR
+    os.makedirs(path, exist_ok=True)
+    return path
+
+
+def data_path(filename: str, *, mkdir: bool = True) -> str:
+    """数据目录下的文件路径；``mkdir=True`` 时顺带创建其父目录。"""
+    path = os.path.join(data_dir(), filename)
+    if mkdir:
+        parent = os.path.dirname(path)
+        if parent:
+            os.makedirs(parent, exist_ok=True)
+    return path
+
+
+def resource_path(filename: str) -> str:
+    """插件资源文件（``assets/`` 等）的绝对路径。"""
+    current = ctx()
+    if current is not None and hasattr(current, 'get_resource_path'):
+        return current.get_resource_path(filename)
+    return os.path.join(PLUGIN_DIR, filename)
+
+
+# ---------------------------------------------------------------------------
+# 配置
+# ---------------------------------------------------------------------------
+
+
+def _deep_fill(defaults, current):
+    """用默认值补齐 ``current`` 缺失的嵌套键（返回新 dict，不改动 defaults）。"""
+    result = deepcopy(defaults)
+    if isinstance(current, dict):
+        for key, value in current.items():
+            if isinstance(result.get(key), dict) and isinstance(value, dict):
+                result[key] = _deep_fill(result[key], value)
+            else:
+                result[key] = value
+    return result
+
+
+def _render_yaml_lines(lines, data, comments, indent=0):
+    """把 dict 渲染成带 ``#`` 注释的 YAML 行（仅用于本地模式写默认配置）。"""
+    prefix = '  ' * indent
+    for key, value in data.items():
+        comment = comments.get(key, '') if isinstance(comments, dict) else ''
+        if isinstance(value, dict):
+            sub = comments.get(key) if isinstance(comments, dict) else None
+            if isinstance(comment, str) and comment:
+                lines.append(f'{prefix}# {comment}')
+            elif isinstance(sub, dict) and sub.get('__desc__'):
+                lines.append(f'{prefix}# {sub["__desc__"]}')
+            lines.append(f'{prefix}{key}:')
+            _render_yaml_lines(lines, value, sub if isinstance(sub, dict) else {}, indent + 1)
+            continue
+        if isinstance(value, bool):
+            text = 'true' if value else 'false'
+        elif value is None:
+            text = 'null'
+        elif isinstance(value, str) and (not value or any(c in value for c in ':#{}[]&*?|>!%@`,\'"')):
+            text = f"'{value}'"
+        else:
+            text = str(value)
+        lines.append(f'{prefix}{key}: {text}  # {comment}' if comment else f'{prefix}{key}: {text}')
+
+
+def _local_config_path() -> str:
+    return data_path('config.yaml')
+
+
+def _local_read_config() -> dict:
+    """框架外读取 ``data/config.yaml``；没有 PyYAML 时返回空 dict。"""
+    path = _local_config_path()
+    if not os.path.isfile(path):
+        return {}
+    try:
+        import yaml
+    except Exception:
+        log.warning('未安装 PyYAML，框架外模式忽略 data/config.yaml')
+        return {}
+    try:
+        with open(path, encoding='utf-8') as fp:
+            return yaml.safe_load(fp) or {}
+    except Exception as error:
+        log.warning(f'读取配置失败 [config.yaml]: {error}')
+        return {}
+
+
+def _local_ensure_config() -> dict:
+    """框架外的 ``ensure_config``：缺文件就带着中文注释写一份默认配置。"""
+    path = _local_config_path()
+    current = _local_read_config()
+    if current:
+        return current
+    lines: list[str] = ['# 1000亿分之一 插件配置（框架外自测生成；字段说明见 runtime.DEFAULT_CONFIG）']
+    _render_yaml_lines(lines, DEFAULT_CONFIG, CONFIG_COMMENTS)
+    try:
+        with open(path, 'w', encoding='utf-8') as fp:
+            fp.write('\n'.join(lines) + '\n')
+        log.info('已生成默认配置: config.yaml')
+    except Exception as error:
+        log.warning(f'写入默认配置失败: {error}')
+    return deepcopy(DEFAULT_CONFIG)
+
+
+def invalidate_config() -> None:
+    """丢弃配置缓存（``/设置`` 写入后调用）。"""
+    global _config_cache, _config_ts
+    with _config_lock:
+        _config_cache = None
+        _config_ts = 0.0
+
+
+def config() -> dict:
+    """读取完整配置（默认值 + 用户配置合并），带 3 秒缓存。"""
+    global _config_cache, _config_ts
+    now = time.monotonic()
+    with _config_lock:
+        if _config_cache is not None and now - _config_ts < _CONFIG_TTL:
+            return _config_cache
+        current = ctx()
+        if current is not None and hasattr(current, 'ensure_config'):
+            data = current.ensure_config(DEFAULT_CONFIG, comments=CONFIG_COMMENTS)
+        else:
+            data = _local_ensure_config()
+        merged = _deep_fill(DEFAULT_CONFIG, data if isinstance(data, dict) else {})
+        _config_cache, _config_ts = merged, now
+        return merged
+
+
+def config_get(path: str, default=None):
+    """按 ``'render.card_width'`` 形式读取配置项。"""
+    value = config()
+    for part in str(path).split('.'):
+        if not isinstance(value, dict) or part not in value:
+            return default
+        value = value[part]
+    return value
+
+
+def set_config(path: str, value) -> bool:
+    """写回一个配置项到 ``data/config.yaml``（只改这一项）。"""
+    keys = [part for part in str(path).split('.') if part]
+    if not keys:
+        return False
+    current = ctx()
+    if current is not None and hasattr(current, 'read_config'):
+        data = current.read_config() or {}
+    else:
+        data = _local_read_config() or deepcopy(DEFAULT_CONFIG)
+    node = data
+    for key in keys[:-1]:
+        if not isinstance(node.get(key), dict):
+            node[key] = {}
+        node = node[key]
+    node[keys[-1]] = value
+    ok = True
+    try:
+        if current is not None and hasattr(current, 'save_config'):
+            current.save_config(data, comments=CONFIG_COMMENTS)
+        else:
+            import yaml
+
+            with open(_local_config_path(), 'w', encoding='utf-8') as fp:
+                yaml.safe_dump(data, fp, allow_unicode=True, sort_keys=False, default_flow_style=False)
+    except Exception as error:
+        log.warning(f'保存配置失败: {error}')
+        ok = False
+    invalidate_config()
+    return ok
+
+
+def enabled() -> bool:
+    """插件总开关。"""
+    return bool(config_get('enabled', True))

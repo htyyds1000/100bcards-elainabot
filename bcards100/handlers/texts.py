@@ -1,0 +1,327 @@
+"""所有面向用户的文案集中在这里（改文案只改这个文件）。
+
+约定：
+* 图片里的文字用 :func:`card_line` / :func:`summary_*` 之类的小函数拼；
+* 回复正文用常量；
+* 不要把文案散落在 handler 里，也不要写进 ``game/api.py``（那里只给原因码）。
+"""
+
+from __future__ import annotations
+
+BRAND = '1000亿分之一'
+COPYRIGHT = '内容版权归 100bcards.com'
+SOURCE = '移植自 eric-thy/100bcards（MIT）'
+
+# ---- 通用 ----
+MAINTENANCE = '🛠 1000亿分之一 正在维护中，请稍后再来～'
+PENDING = '🚧 这个功能还在接入中，稍后再试一次吧～'
+ERROR_GENERIC = '💥 出了点小问题，已经记进日志了，稍后再试一次吧～'
+ERROR_TIMEOUT = '⌛ 这次处理超时了，稍后再试一次吧～'
+NEED_OWNER = '🔒 这个指令只有机器人主人可以使用。'
+UNKNOWN_CARD = '❓ 没认出这个编号，格式像这样：0017252811549-0329'
+INVALID_INPUT = '❓ 参数格式不对，发 /帮助 看看用法吧。'
+SAVE_EMPTY = '📭 你还一张卡都没有，先发 /抽卡 试试手气吧！'
+
+# ---- 抽卡 ----
+DRAW_TITLE = '🎴 抽卡结果'
+DRAW_HINT = '想再来一次？点下面的按钮，或者继续发 /抽卡。'
+DRAW_DEGRADED = '（抽卡模块还在接入中，这次先用演示卡：数值是真的，保底/剧情还没接上）'
+DRAW_LEVEL_UP = '⬆️ 升到 {lv} 级了！'
+DRAW_CHEST = '🎁 升级宝箱 ×{count}（新的卡包选择已经解锁）'
+DRAW_NOTHING = '😵 这次什么都没开出来，换个卡包试试？'
+
+# ---- 卡包 ----
+PACK_TITLE = '📦 卡包列表'
+PACK_HINT = '点卡包切换当前卡包，然后再发 /抽卡。'
+PACK_CURRENT = '当前卡包：{name}'
+PACK_OWNED = '拥有 {count}'
+PACK_FREE = '免费'
+PACK_PAGE = '第 {page}/{pages} 页'
+PACK_NOT_OWNED = '🔒 你还没有这个卡包，先去市场领一个吧～'
+
+# ---- 市场 ----
+MARKET_TITLE = '🏪 市场货架'
+MARKET_HINT = '每个货架 15 分钟换一批，点按钮领取。'
+MARKET_REFRESH = '下次刷新：{minutes} 分 {seconds} 秒后'
+MARKET_OFFER = '{index}. {name}（{count} 张）'
+MARKET_CLAIMED = '已领取'
+MARKET_BASE = '免费基础包'
+MARKET_GOLD = '等级黄金包'
+MARKET_EMPTY = '这一批已经领完了，等下次刷新吧。'
+
+# ---- 图鉴 ----
+BINDER_TITLE = '📚 我的图鉴'
+BINDER_HINT = '点稀有度筛选，或翻页查看更早收藏的卡。'
+BINDER_EMPTY = '📭 这个分类还没有卡，先去 /抽卡 吧！'
+BINDER_STATS = '共 {total} 张 · 第 {page}/{pages} 页'
+BINDER_TIER_ALL = '全部'
+
+# ---- 奖杯 / 等级 / 我的 ----
+TROPHY_TITLE = '🏆 奖杯'
+TROPHY_EMPTY = '还没有解锁任何奖杯，多抽几张卡吧！'
+TROPHY_PENDING = '（奖杯模块还在接入中，这里先显示已经有记录的计数）'
+LEVEL_TITLE = '⭐ 等级'
+LEVEL_PENDING = '（等级模块还在接入中）'
+LEVEL_SUMMARY = '{lv} 级 · 充能 {charge}/{cells}'
+LEVEL_NEXT = '再充满 {rest} 格就升级了'
+LEVEL_WEIGHTS = '当前稀有度权重：' + ' / '.join(('N', 'R', 'SR', 'SSR', 'UR'))
+MY_TITLE = '🙋 我的收藏'
+MY_LINES_EMPTY = SAVE_EMPTY
+
+# ---- 礼物 / 分享 / 导入导出 ----
+GIFT_TITLE = '🎁 领取礼物'
+GIFT_OK = '✅ 收到 {name}！这张卡已经放进你的收藏。'
+GIFT_QUOTA = '今日已领 {used}/{limit} 份'
+GIFT_LIMIT = '🌙 今天的礼物已经领完啦，明天再来吧。'
+GIFT_OWNED = '🤝 这张卡你已经有了。'
+GIFT_INVALID = '❓ 这个礼物码认不出来，检查一下有没有粘全？'
+GIFT_PENDING = PENDING
+GIFT_USAGE = '用法：/礼物 礼物码（25 位，可以带横线）'
+SHARE_TITLE = '💌 分享卡'
+SHARE_NO_CARD = '还没有可以分享的卡，先去 /抽卡 吧！'
+SHARE_HINT = '把图片发出去，或者把下面的礼物码发给朋友。'
+SHARE_CODE = '礼物码：{code}'
+SHARE_NO_CODE = '（礼物码模块还在接入中，暂时无法生成）'
+EXPORT_TITLE = '💾 存档导出'
+EXPORT_HINT = '把下面这段文本原样保存好，用 /导入 就能恢复。'
+EXPORT_TOO_LONG = '存档比较长，已经作为文件发给你了。'
+EXPORT_FAILED = '导出失败了，稍后再试一次吧。'
+IMPORT_OK = '✅ 存档导入成功：现在有 {total} 张卡。'
+IMPORT_USAGE = '用法：/导入 存档文本'
+IMPORT_FAILED = '❌ 导入失败：{reason}'
+RESET_OK = '♻️ 存档已重置，一切从头开始。'
+SETTINGS_TITLE = '⚙️ 设置'
+SETTINGS_HINT = '点按钮切换开关，或者直接改 data/config.yaml。'
+SETTINGS_OWNER_ONLY = '（当前只有机器人主人能改设置）'
+
+# ---- 帮助 ----
+HELP_TITLE = '📖 指令一览'
+HELP_LINES = [
+    '/抽卡 开当前卡包',
+    '/卡包 选择卡包',
+    '/市场 15 分钟货架',
+    '/图鉴 按稀有度归档',
+    '/奖杯 /等级 进度',
+    '/礼物 <码> 领取别人的卡',
+    '/分享 生成分享卡',
+    '/查卡 <编号> 看某一张卡',
+    '/我的 我的统计',
+    '/导出 /导入 存档互通',
+    '/设置 插件设置',
+]
+HELP_FOOTER = f'{BRAND} · {SOURCE} · {COPYRIGHT}'
+HELP_CHANNEL_TIP = '群里 @我 发指令，单聊直接发也可以～'
+
+#: 按钮数据前缀
+PREFIX = 'bc:'
+
+RARITY_KEYS = ('N', 'R', 'SR', 'SSR', 'UR')
+
+
+# ---------------------------------------------------------------------------
+# 小工具
+# ---------------------------------------------------------------------------
+
+
+SHELF_LABELS = {'normal': '卡包', 'blue': '稀有', 'purple': '史诗', 'gold': '黄金'}
+
+
+def shelf_label(shelf) -> str:
+    """货架稀有度的中文短标签（卡包封面用）。"""
+    return SHELF_LABELS.get(str(shelf or 'normal'), '卡包')
+
+
+def rarity_label(tier) -> str:
+    """稀有度短标签（0..4 → N/R/SR/SSR/UR）。"""
+    try:
+        index = int(tier or 0)
+    except (TypeError, ValueError):
+        index = 0
+    index = max(0, min(len(RARITY_KEYS) - 1, index))
+    return RARITY_KEYS[index]
+
+
+def serial_of(person: dict) -> str:
+    """卡牌编号（11 位人物编号 - 4 位月龄）。"""
+    try:
+        return f"{int(person['id']):011d}-{int(person['age']):04d}"
+    except (KeyError, TypeError, ValueError):
+        return ''
+
+
+def card_line(index, person: dict, collect_index=None) -> str:
+    """一行卡面摘要：``1. SSR 伊姆霍特普 · 144 · #3``。"""
+    if not isinstance(person, dict):
+        return ''
+    parts = [f"{index}. {rarity_label(person.get('tier'))} {person.get('name') or '？'}",
+             str(person.get('score') or 0)]
+    if collect_index:
+        parts.append(f'#{collect_index}')
+    return ' · '.join(parts)
+
+
+def card_lines(persons, collect=None) -> list[str]:
+    """多张卡的摘要行（``collect`` 为收藏序号列表）。"""
+    lines = []
+    for index, person in enumerate(persons or [], 1):
+        collect_index = None
+        if collect and index - 1 < len(collect):
+            collect_index = collect[index - 1]
+        lines.append(card_line(index, person, collect_index))
+    return lines
+
+
+def card_meta(person: dict) -> list[str]:
+    """卡面字段明细（``/查卡`` 与 Web 预览页共用）。"""
+    if not isinstance(person, dict):
+        return []
+    lines = [
+        f"编号：{serial_of(person)}",
+        f"稀有度：{rarity_label(person.get('tier'))}（{person.get('score') or 0} 分）",
+        f"身份：{person.get('role') or '—'}",
+        f"出身：{person.get('nation') or ''}{person.get('place') or ''} · {person.get('era') or ''}",
+    ]
+    if person.get('year') is not None:
+        lines.append(f"年份：{person.get('year')} · 月龄 {person.get('age')}")
+    if person.get('wish'):
+        lines.append(f"愿望：{person.get('wish')}")
+    attributes = person.get('attributes') or []
+    if attributes:
+        lines.append('六维：' + ' '.join(
+            f"{item.get('name')}{item.get('score')}" for item in attributes if isinstance(item, dict)
+        ))
+    talents = person.get('tags') or []
+    if talents:
+        from ..game import data as game_data
+
+        names = []
+        for item in talents[:8]:
+            if not isinstance(item, dict):
+                continue
+            try:
+                name = game_data.ABILITIES[int(item.get('i') or 0)]['name']
+            except (IndexError, KeyError, TypeError, ValueError):
+                name = '？'
+            names.append(f"[{rarity_label(item.get('tier'))}] {name}")
+        lines.append('天赋：' + '、'.join(names))
+    return lines
+
+
+def level_lines(info: dict) -> list[str]:
+    """``/等级`` 的文字内容。"""
+    lv = int(info.get('lv') or 1)
+    charge = int(info.get('charge') or 0)
+    cells = int(info.get('cells') or 10)
+    lines = [LEVEL_SUMMARY.format(lv=lv, charge=charge, cells=cells),
+             '充能：' + '▰' * charge + '▱' * max(0, cells - charge)]
+    lines.append(LEVEL_NEXT.format(rest=max(0, cells - charge)) if charge < cells else '✨ 满格了！')
+    lines.append(f"宝箱：{int(info.get('chests') or 0)} 个")
+    weights = info.get('weights')
+    if weights:
+        shares = _share_text(weights)
+        lines.append('当前稀有度权重：' + ' '.join(
+            f'{RARITY_KEYS[i]} {shares[i]}' for i in range(min(5, len(shares)))))
+    if info.get('degraded'):
+        lines.append(LEVEL_PENDING)
+    return lines
+
+
+def _share_text(weights) -> list[str]:
+    total = sum(float(value) for value in weights) or 1.0
+    return [f'{float(value) / total * 100:.2f}%' for value in weights]
+
+
+def trophy_lines(result: dict) -> list[str]:
+    """``/奖杯`` 的文字内容。"""
+    items = result.get('items') or []
+    if not items:
+        return [TROPHY_EMPTY]
+    lines = [f"已解锁 {result.get('done') or 0} / {len(items)} 项", '']
+    for item in items[:12]:
+        mark = '✅' if item.get('done') else '▫️'
+        name = item.get('name') or item.get('track') or '？'
+        value = item.get('value') or 0
+        target = item.get('target')
+        lines.append(f"{mark} {name}  {value}" + (f' / {target}' if target else ''))
+    if result.get('degraded'):
+        lines.append(TROPHY_PENDING)
+    return lines
+
+
+def market_lines(result: dict, refresh_text: str | None = None) -> list[str]:
+    """``/市场`` 的文字内容。"""
+    lines = []
+    if refresh_text:
+        lines.append(refresh_text)
+    offers = result.get('offers') or []
+    if offers:
+        for offer in offers:
+            state = f"（{MARKET_CLAIMED}）" if offer.get('claimed') else (
+                '（免费）' if offer.get('free') else '')
+            lines.append(f"{int(offer.get('index') or 0) + 1}. "
+                         f"{offer.get('name') or '卡包'}{state}")
+    else:
+        lines.append(MARKET_EMPTY)
+    return lines
+
+
+def binders_stats_text(result: dict) -> str:
+    """图鉴页脚：``共 12 张 · 第 1/2 页``。"""
+    return BINDER_STATS.format(total=result.get('total') or 0,
+                               page=int(result.get('page') or 0) + 1,
+                               pages=max(1, int(result.get('pages') or 1)))
+
+
+def my_lines(profile: dict) -> list[str]:
+    """``/我的`` 的文字内容。"""
+    total = int(profile.get('total') or 0)
+    if total == 0:
+        return [SAVE_EMPTY]
+    tiers = profile.get('tiers') or [0, 0, 0, 0, 0]
+    lines = [
+        f'收藏：{total} 张',
+        '稀有度：' + ' '.join(f'{RARITY_KEYS[i]} {tiers[i]}' for i in range(len(tiers))),
+        f"等级：{int(profile.get('lv') or 1)} 级（充能 {int(profile.get('charge') or 0)}/"
+        f"{int(profile.get('cells') or 10)}）",
+        f"开包次数：{int(profile.get('draws') or 0)} · 收礼物：{int(profile.get('gifted') or 0)}",
+    ]
+    best = profile.get('best')
+    if best:
+        lines.append(f"最高分：{rarity_label(best.get('tier'))} {best.get('name')} · "
+                     f"{best.get('score')} 分")
+    packs = profile.get('packs') or {}
+    if packs:
+        lines.append(f"待开卡包：{sum(int(v or 0) for v in packs.values())} 个")
+    stats = profile.get('stats') or {}
+    if stats.get('places'):
+        lines.append(f"去过的地方：{stats['places']} 种 · 职业：{stats.get('roles') or 0} 种 · "
+                     f"天赋：{stats.get('talents') or 0} 种")
+    return lines
+
+
+def settings_lines(config: dict, module_ready: dict, save_stats: dict,
+                   cache_stats: dict) -> list[str]:
+    """``/设置`` 的文字内容。"""
+    render = config.get('render') or {}
+    gameplay = config.get('gameplay') or {}
+    gift = config.get('gift') or {}
+    pending = [name for name, ready in (module_ready or {}).items() if not ready]
+    lines = [
+        f"渲染：卡宽 {render.get('card_width')} · 分享 {render.get('share_width')} · "
+        f"缓存 {render.get('cache_mb')}MB",
+        f"显示收藏序号：{'是' if render.get('show_collect_index') else '否'} · "
+        f"显示等级：{'是' if render.get('show_level') else '否'}",
+        f"开包张数：{gameplay.get('base_pack_size') or '按卡包'} · "
+        f"市场刷新提示：{'开' if gameplay.get('market_refresh_hint') else '关'}",
+        f"每日礼物上限：{gift.get('daily_limit')}",
+        f"存档：{save_stats.get('users') or 0} 人 · schema v{save_stats.get('schema_version')}",
+        f"图片缓存：内存 {cache_stats.get('memory_entries') or 0} 张 · "
+        f"磁盘 {cache_stats.get('disk_files') or 0} 个",
+        f"未就绪模块：{'、'.join(pending) if pending else '全部就绪'}",
+    ]
+    return lines
+
+
+def help_lines() -> list[str]:
+    """帮助正文（图片与纯文本共用）。"""
+    return [HELP_CHANNEL_TIP, ''] + HELP_LINES

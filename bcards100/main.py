@@ -1,0 +1,146 @@
+"""《1000亿分之一》ElainaBot v2 插件入口。
+
+职责只有"接入与基础设施"：
+* 声明插件元数据、生成默认配置（带中文注释）
+* 预加载数据表与字体、暖机一张卡（避免第一条指令等太久）
+* 导入 handlers 子模块（指令 / 按钮回调 / Web 预览页）
+* 卸载时关闭 sqlite、取消后台任务、注销 Web 页面与路由
+
+玩法数值由 ``game/`` 下的模块提供（并行开发），本插件通过 ``game/api.py``
+统一调用，模块缺失时自动降级，不会因为别人还没写完就加载失败。
+"""
+
+from __future__ import annotations
+
+import asyncio
+
+import core.plugin.context as plugin_context
+from core.plugin.decorators import on_load, on_unload
+
+from . import runtime
+
+__plugin_meta__ = {
+    'name': '1000亿分之一',
+    'version': '0.1.0',
+    'author': '移植自 eric-thy/100bcards（MIT）',
+    'description': (
+        '把 1000亿分之一（1 in 100 Billion）卡牌玩法搬进 QQ：'
+        '抽卡、卡包、15 分钟市场、图鉴、奖杯、等级、礼物码与分享卡，'
+        '卡面用 Pillow 逐像素复刻原版。'
+        '内容版权归 100bcards.com。'
+    ),
+    'github': 'https://github.com/eric-thy/100bcards',
+    'license': 'MIT',
+}
+
+#: 框架在导入插件前注入的上下文（框架外运行为 None，见 runtime.ctx()）
+ctx = plugin_context.ctx
+
+# ---- 显式导入处理器（框架只执行入口文件，子模块必须在这里导入）----
+from .handlers import commands, interactions, share, web  # noqa: E402,F401
+from .game import api as game_api  # noqa: E402
+from .game import store as save_store  # noqa: E402
+from .render import service as render_service  # noqa: E402
+
+#: 后台任务（目前只用来定期修剪图片缓存，卸载时取消）
+_cache_task: asyncio.Task | None = None
+#: 缓存修剪间隔（秒）
+CACHE_SWEEP_INTERVAL = 600
+
+
+def _ensure_config() -> dict:
+    """生成/补全 ``data/config.yaml``（带中文字段注释）。"""
+    current = runtime.ctx()
+    if current is not None and hasattr(current, 'ensure_config'):
+        return current.ensure_config(runtime.DEFAULT_CONFIG, comments=runtime.CONFIG_COMMENTS)
+    return runtime.config()
+
+
+def _apply_config(config: dict) -> None:
+    """把配置同步给渲染服务。"""
+    render = (config or {}).get('render') or {}
+    render_service.configure(
+        card_width=render.get('card_width'),
+        share_width=render.get('share_width'),
+        show_collect_index=render.get('show_collect_index'),
+        show_level=render.get('show_level'),
+        cache_mb=render.get('cache_mb'),
+    )
+
+
+async def _cache_sweeper() -> None:
+    """定期修剪磁盘缓存，防止 data/cache 无限增长。"""
+    while True:
+        await asyncio.sleep(CACHE_SWEEP_INTERVAL)
+        try:
+            await asyncio.to_thread(render_service.cache_stats)
+            await asyncio.to_thread(render_service.clear_expired)
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            runtime.log.exception('图片缓存清理失败')
+
+
+@on_load
+async def _on_load() -> None:
+    """插件加载：配置 → 数据/字体预热 → 页面注册 → 后台任务。"""
+    global _cache_task
+    config = _ensure_config()
+    _apply_config(config)
+    runtime.log.info('1000亿分之一 正在加载：预加载数据与字体…')
+
+    warmup = await asyncio.to_thread(game_api.prewarm)
+    render_warm = await asyncio.to_thread(render_service.prewarm)
+    if render_warm.get('ok'):
+        runtime.log.info(
+            f"渲染暖机完成：{render_warm.get('bytes')} 字节 / {render_warm.get('ms')} ms")
+    else:
+        runtime.log.warning(f"渲染暖机失败：{render_warm.get('error')}")
+
+    readiness = await asyncio.to_thread(game_api.module_ready)
+    pending = [name for name, ready in readiness.items() if not ready]
+    runtime.log.info(
+        '1000亿分之一 已加载'
+        + (f'（未就绪模块：{"、".join(pending)}，相关指令走降级路径）' if pending else '（全部模块就绪）')
+    )
+    if warmup.get('ok'):
+        runtime.log.info(f"引擎暖机：{warmup.get('name')} / {warmup.get('ms')} ms")
+
+    try:  # 页面注册在导入期已经做过，这里补一次保证热重载后仍在
+        await asyncio.to_thread(web.register)
+    except Exception:
+        runtime.log.exception('Web 预览页注册失败')
+
+    if _cache_task is None or _cache_task.done():
+        _cache_task = asyncio.create_task(_cache_sweeper())
+
+
+@on_unload
+async def _on_unload() -> None:
+    """插件卸载：取消任务 → 注销页面 → 关闭 sqlite。"""
+    global _cache_task
+    if _cache_task is not None:
+        _cache_task.cancel()
+        try:
+            await _cache_task
+        except asyncio.CancelledError:
+            pass
+        except Exception:
+            runtime.log.exception('缓存任务退出时出错')
+        _cache_task = None
+    try:
+        web.unregister()
+    except Exception:
+        runtime.log.exception('Web 预览页注销失败')
+    try:
+        await asyncio.to_thread(save_store.close)
+    except Exception:
+        runtime.log.exception('关闭存档库失败')
+    runtime.log.info('1000亿分之一 已卸载')
+
+
+#: 导入期就把 Web 页面注册好（框架要求页面/路由在导入期间注册）
+try:
+    web.register()
+except Exception:  # 框架外导入（单测、dev 工具）也不应该失败
+    runtime.log.exception('Web 预览页注册失败（导入期）')

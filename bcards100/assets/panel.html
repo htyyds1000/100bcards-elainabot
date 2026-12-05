@@ -1,0 +1,241 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>1000亿分之一 · 卡面预览</title>
+<style>
+  :root {
+    --bg: #14121d;
+    --panel: #1e1b2b;
+    --panel-2: #262235;
+    --line: #3a3450;
+    --ink: #f2ecff;
+    --muted: #a99fc4;
+    --accent: #b07bff;
+    --gold: #e6b23c;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    padding: 18px;
+    font: 14px/1.6 "PingFang SC", "Microsoft YaHei", system-ui, sans-serif;
+    background: var(--bg);
+    color: var(--ink);
+  }
+  h1 { font-size: 18px; margin: 0 0 4px; }
+  .sub { color: var(--muted); font-size: 12px; margin-bottom: 14px; }
+  .bar {
+    display: flex; flex-wrap: wrap; gap: 10px; align-items: flex-end;
+    background: var(--panel); border: 1px solid var(--line); border-radius: 12px;
+    padding: 12px; margin-bottom: 14px;
+  }
+  label { display: block; font-size: 12px; color: var(--muted); margin-bottom: 4px; }
+  input, select, button {
+    font: inherit; color: var(--ink); background: var(--panel-2);
+    border: 1px solid var(--line); border-radius: 8px; padding: 7px 10px; outline: none;
+  }
+  input:focus, select:focus { border-color: var(--accent); }
+  #cardId { width: 190px; }
+  #age { width: 90px; }
+  button { cursor: pointer; background: linear-gradient(180deg, #8b5cf6, #6d3fd4); border-color: #7c4fe0; }
+  button.ghost { background: var(--panel-2); border-color: var(--line); }
+  button:disabled { opacity: .55; cursor: progress; }
+  .grid { display: grid; grid-template-columns: minmax(280px, 420px) 1fr; gap: 14px; align-items: start; }
+  @media (max-width: 900px) { .grid { grid-template-columns: 1fr; } }
+  .card-box {
+    background: var(--panel); border: 1px solid var(--line); border-radius: 12px; padding: 10px;
+    min-height: 120px;
+  }
+  .card-box img { width: 100%; height: auto; display: block; border-radius: 8px; }
+  .fields { background: var(--panel); border: 1px solid var(--line); border-radius: 12px; padding: 12px; }
+  .fields table { width: 100%; border-collapse: collapse; }
+  .fields td { padding: 3px 6px; vertical-align: top; border-bottom: 1px dashed rgba(255,255,255,.06); }
+  .fields td.k { color: var(--muted); width: 96px; white-space: nowrap; }
+  .chip {
+    display: inline-block; padding: 1px 8px; border-radius: 999px; font-size: 12px;
+    background: rgba(176,123,255,.18); border: 1px solid rgba(176,123,255,.45); margin: 0 4px 4px 0;
+  }
+  .chip.ur { background: rgba(230,178,60,.2); border-color: rgba(230,178,60,.6); color: #ffe6a5; }
+  .chip.ssr { background: rgba(255,95,162,.18); border-color: rgba(255,95,162,.55); }
+  .hint { color: var(--muted); font-size: 12px; }
+  .status { font-size: 12px; color: var(--muted); margin-bottom: 12px; }
+  .batch { display: grid; grid-template-columns: repeat(auto-fill, minmax(150px, 1fr)); gap: 10px; margin-top: 12px; }
+  .batch figure { margin: 0; background: var(--panel); border: 1px solid var(--line); border-radius: 10px; padding: 6px; }
+  .batch img { width: 100%; border-radius: 6px; display: block; }
+  .batch figcaption { font-size: 11px; color: var(--muted); margin-top: 4px; text-align: center; }
+  .err { color: #ff8c8c; font-size: 13px; }
+</style>
+</head>
+<body>
+  <h1>1000亿分之一 · 卡面预览</h1>
+  <div class="sub">输入卡牌编号（或 <code>人物编号:月龄</code>）即可出图；「随机 10 张」用来批量审不同时代 / 文化的像素场景。</div>
+  <div class="status" id="status">正在读取插件状态…</div>
+
+  <div class="bar">
+    <div>
+      <label for="cardId">卡牌编号 / id:age</label>
+      <input id="cardId" value="0017252811549-0329" placeholder="0017252811549-0329" spellcheck="false">
+    </div>
+    <div>
+      <label for="age">月龄（可覆盖编号里的）</label>
+      <input id="age" value="" placeholder="329" inputmode="numeric">
+    </div>
+    <div>
+      <label for="width">宽度</label>
+      <select id="width">
+        <option value="640">640</option>
+        <option value="760" selected>760</option>
+        <option value="900">900</option>
+        <option value="1080">1080</option>
+      </select>
+    </div>
+    <div>
+      <label for="collect">收藏序号</label>
+      <input id="collect" value="" placeholder="留空" inputmode="numeric">
+    </div>
+    <button id="render">出图</button>
+    <button id="random" class="ghost">随机 10 张</button>
+    <button id="clear" class="ghost">清缓存</button>
+  </div>
+
+  <div class="grid">
+    <div class="card-box" id="cardBox">还没有图，点「出图」。</div>
+    <div class="fields" id="fields"></div>
+  </div>
+
+  <div class="batch" id="batch"></div>
+
+<script>
+(() => {
+  const $ = (id) => document.getElementById(id);
+  const DEFAULTS = { id: '0017252811549-0329', age: '', width: '760', collect: '' };
+  let widths = [640, 760, 900, 1080];
+
+  function setStatus(text, isError) {
+    const el = $('status');
+    el.textContent = text;
+    el.className = 'status' + (isError ? ' err' : '');
+  }
+
+  function tierClass(tier) {
+    return ['n', 'r', 'sr', 'ssr', 'ur'][Math.max(0, Math.min(4, tier | 0))] || '';
+  }
+
+  function renderFields(data) {
+    const f = data.fields || {};
+    const rows = [];
+    const push = (k, v) => { if (v !== undefined && v !== null && v !== '') rows.push(`<tr><td class="k">${k}</td><td>${v}</td></tr>`); };
+    push('编号', f.serial);
+    push('稀有度', `<span class="chip ${tierClass(f.tier)}">${f.rarity || ''}</span> 分数 ${f.score}`);
+    push('名字', f.name);
+    push('身份', f.role);
+    push('时代', [f.nation, f.place, f.era].filter(Boolean).join(' · '));
+    push('年份', f.year !== undefined && f.year !== null ? `${f.year} 年 · 月龄 ${f.age}` : '');
+    push('愿望', f.wish);
+    push('收藏序号', f.collectIndex);
+    if (f.attributes && f.attributes.length) {
+      push('六维', f.attributes.map((a) => `<span class="chip">${a.name} ${a.score}</span>`).join(''));
+    }
+    if (f.talents && f.talents.length) {
+      push('天赋', f.talents.map((t) => `<span class="chip ${tierClass(t.tier)}">${t.name || '？'}</span>`).join(''));
+    }
+    push('图片', `${data.width}px · ${(data.bytes / 1024).toFixed(1)} KB`);
+    $('fields').innerHTML = `<table>${rows.join('')}</table>`;
+  }
+
+  async function loadStatus() {
+    try {
+      const res = await fetch('/api/ext/bcards100/status', { credentials: 'same-origin' });
+      const data = await res.json();
+      if (data && data.ok) {
+        const pending = Object.entries(data.modules || {}).filter(([, v]) => !v).map(([k]) => k);
+        const cache = data.cache || {};
+        setStatus(`模块：${pending.length ? '未就绪 → ' + pending.join('、') : '全部就绪'} ｜ `
+          + `缓存 内存 ${cache.memory_entries || 0} 张 / 磁盘 ${cache.disk_files || 0} 个 ｜ `
+          + `存档 ${(data.save || {}).users || 0} 人`);
+        if (Array.isArray(data.widths) && data.widths.length) {
+          widths = data.widths;
+          const select = $('width');
+          select.innerHTML = widths.map((w) => `<option value="${w}">${w}</option>`).join('');
+          select.value = String(DEFAULTS.width);
+        }
+      } else {
+        setStatus('状态接口返回异常：' + JSON.stringify(data).slice(0, 160), true);
+      }
+    } catch (error) {
+      setStatus('无法读取插件状态（可能未登录面板）：' + error, true);
+    }
+  }
+
+  async function renderCard() {
+    const id = $('cardId').value.trim();
+    if (!id) { setStatus('请先填卡牌编号', true); return; }
+    const width = $('width').value || DEFAULTS.width;
+    const params = new URLSearchParams({ id, width, format: 'json' });
+    if ($('age').value.trim()) params.set('age', $('age').value.trim());
+    if ($('collect').value.trim()) params.set('collect', $('collect').value.trim());
+    $('render').disabled = true;
+    setStatus('渲染中…');
+    try {
+      const res = await fetch('/api/ext/bcards100/preview?' + params.toString(), { credentials: 'same-origin' });
+      const data = await res.json();
+      if (!res.ok || !data.ok) { setStatus('渲染失败：' + (data.error || res.status), true); return; }
+      $('cardBox').innerHTML = `<img alt="卡面" src="${data.image}">`;
+      renderFields(data);
+      $('batch').innerHTML = '';
+      const f = data.fields || {};
+      setStatus(`已渲染 ${f.serial || ''} · ${data.width}px · ${(data.bytes / 1024).toFixed(1)} KB`);
+    } catch (error) {
+      setStatus('请求失败：' + error, true);
+    } finally {
+      $('render').disabled = false;
+    }
+  }
+
+  async function randomBatch() {
+    const width = $('width').value || DEFAULTS.width;
+    const params = new URLSearchParams({ count: '10', width });
+    $('random').disabled = true;
+    setStatus('随机生成 10 张…');
+    try {
+      const res = await fetch('/api/ext/bcards100/preview?' + params.toString(), { credentials: 'same-origin' });
+      const data = await res.json();
+      if (!res.ok || !data.ok) { setStatus('批量出图失败：' + (data.error || res.status), true); return; }
+      $('batch').innerHTML = (data.cards || []).map((card) => {
+        const f = card.fields || {};
+        return `<figure><img alt="${f.serial}" src="${card.image}">
+          <figcaption>${f.rarity || ''} ${f.name || ''}<br>${f.serial || ''}</figcaption></figure>`;
+      }).join('');
+      setStatus(`随机 ${data.cards.length} 张完成（seed=${data.seed}，抄下来可复现）`);
+    } catch (error) {
+      setStatus('请求失败：' + error, true);
+    } finally {
+      $('random').disabled = false;
+    }
+  }
+
+  async function clearCache() {
+    try {
+      const res = await fetch('/api/ext/bcards100/status', { credentials: 'same-origin' });
+      const data = await res.json();
+      const cache = (data && data.cache) || {};
+      setStatus(`缓存概况：内存 ${cache.memory_entries || 0} 张（${((cache.memory_bytes || 0) / 1048576).toFixed(1)} MB）`
+        + ` / 磁盘 ${cache.disk_files || 0} 个（${((cache.disk_bytes || 0) / 1048576).toFixed(1)} MB）`);
+    } catch (error) {
+      setStatus('读取缓存概况失败：' + error, true);
+    }
+  }
+
+  $('render').addEventListener('click', renderCard);
+  $('random').addEventListener('click', randomBatch);
+  $('clear').addEventListener('click', clearCache);
+  $('cardId').addEventListener('keydown', (e) => { if (e.key === 'Enter') renderCard(); });
+  $('age').addEventListener('keydown', (e) => { if (e.key === 'Enter') renderCard(); });
+
+  loadStatus();
+  renderCard();
+})();
+</script>
+</body>
+</html>

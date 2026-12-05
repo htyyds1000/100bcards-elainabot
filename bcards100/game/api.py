@@ -1,0 +1,1242 @@
+"""玩法门面：handler 与玩法模块之间**唯一的集成点**。
+
+handler 只调用本模块的函数，从不直接 import ``packs`` / ``market`` / ``gift`` /
+``level`` / ``trophy`` / ``collection``。这样并行开发期间：
+
+* 玩法模块还没写完 → :func:`module` 的 lazy import 拿到 ``None``，
+  对应函数返回 ``{'ok': False, 'reason': 'pending', ...}``，插件照常加载、照常出图；
+* 玩法模块提交后 → 重启/热重载即自动接管，handler 一行都不用改。
+
+返回值约定（所有函数一致）::
+
+    {
+      'ok': bool,          # 动作是否成功
+      'reason': str|None,  # 失败原因码：'pending'（模块未就绪）/ 'invalid' / 'owned' / 'error'
+      'detail': str|None,  # 排错用的细节（不直接给用户看）
+      'degraded': bool,    # 是否走了降级实现
+      ...                  # 各函数自己的字段
+    }
+
+用户可见文案一律在 ``handlers/texts.py``，这里只给原因码。
+
+与正式存档 schema（``game/save.fresh_save()``，与原始网页 localStorage 同名）的关系：
+卡键在 ``save['keys']``（``"id:age"`` 的列表，顺序即收藏顺序），卡包在
+``save['packs']``（``"kind:N" -> 数量``），当前卡包 ``save['currentPack']``，
+等级 ``save['level'] = {'lv','charge'}``，礼物 ``save['giftDay'] / save['gifted']``。
+本模块读存档时两种结构都认（正式 schema 优先，本插件的最小骨架兜底）。
+
+玩法模块期望的接口（调用时用 :func:`_call` 适配签名差异）::
+
+    game.packs      : open_pack(pack_key, save_state=None, rng=None) -> {'cards','state'}
+                      / owned_keys(save) / draw_person(...)
+    game.market     : market_state(save, now_ms=None) / claim_offer(save, index, now_ms=None)
+                      / claim_base(save) / claim_gold(save) / roll_shelf(...)
+    game.gift       : encode(person_or_tuple) / decode(code) / bits(code) / watermark_bits(code)
+    game.level      : apply_exp(level_state, tiers) / level_weights(lv) / exp_for_cards(tiers)
+    game.wishes     : apply_wish(person, wish_id)
+    game.trophy     : trophies(save) / state(save)
+    game.collection : binder(...) / list_cards(...)
+    game.save       : fresh_save() / normalize(data) / export_save(data) / import_save(text)
+"""
+
+from __future__ import annotations
+
+import importlib
+import inspect
+import random
+import time
+from functools import lru_cache
+
+from .. import runtime
+from . import data as game_data
+from . import identity, store
+
+#: 玩法模块名（与 ``game/`` 下的文件名一致）
+MODULE_NAMES = ('packs', 'market', 'gift', 'level', 'wishes', 'trophy', 'collection', 'save')
+
+#: 允许的卡包张数（原版 validPackKey 只认 1 / 3 / 5 / 10）
+PACK_SIZES = (1, 3, 5, 10)
+
+_modules: dict[str, object | None] = {}
+_warned: set[str] = set()
+
+
+# ---------------------------------------------------------------------------
+# 模块装载与降级基础设施
+# ---------------------------------------------------------------------------
+
+
+def module(name: str):
+    """惰性导入玩法模块；缺失或导入失败时返回 ``None``（每个模块只记一次日志）。
+
+    导入失败**不缓存失败结果**：模块文件稍后出现时，下一次调用就能拿到它。
+    """
+    if name in _modules:
+        return _modules[name]
+    try:
+        mod = importlib.import_module(f'.{name}', __package__)
+    except ImportError:
+        if name not in _warned:
+            _warned.add(name)
+            runtime.log.info(f'玩法模块 game.{name} 尚未就绪：相关指令走降级路径')
+        return None
+    _modules[name] = mod
+    return mod
+
+
+def forget_modules() -> None:
+    """丢掉模块缓存（热重载 / 测试用）。"""
+    _modules.clear()
+    _warned.clear()
+
+
+def module_ready() -> dict:
+    """各玩法模块的就绪状态（Web 预览页与 ``/设置`` 展示）。"""
+    return {name: module(name) is not None for name in MODULE_NAMES}
+
+
+def _pending(**extra) -> dict:
+    """降级返回值：模块还没接上。"""
+    result = {'ok': False, 'reason': 'pending', 'detail': None, 'degraded': True}
+    result.update(extra)
+    return result
+
+
+def _failed(error, **extra) -> dict:
+    """降级返回值：玩法模块抛异常（调用方已记日志）。"""
+    result = {'ok': False, 'reason': 'error', 'detail': str(error), 'degraded': False}
+    result.update(extra)
+    return result
+
+
+def _call(fn, values: dict):
+    """按目标函数签名挑参数后调用。
+
+    玩法模块的形参命名（``save`` / ``save_state`` / ``state`` / ``pack_key``…）
+    可能与这里的预期不完全一致，因此先 introspect 签名，只传它认识的键；
+    实在调不通时抛 ``TypeError``，由调用方降级。
+    """
+    try:
+        signature = inspect.signature(fn)
+    except (TypeError, ValueError):
+        return fn()
+    params = signature.parameters
+    if any(param.kind is param.VAR_KEYWORD for param in params.values()):
+        return fn(**values)
+    allowed = (inspect.Parameter.POSITIONAL_OR_KEYWORD, inspect.Parameter.KEYWORD_ONLY)
+    kwargs = {
+        name: value
+        for name, value in values.items()
+        if name in params and params[name].kind in allowed
+    }
+    return fn(**kwargs)
+
+
+# ---------------------------------------------------------------------------
+# 卡数据小工具
+# ---------------------------------------------------------------------------
+
+
+@lru_cache(maxsize=512)
+def _load_person_cached(key: str) -> dict | None:
+    try:
+        return identity.load_person(key)
+    except Exception as error:
+        runtime.log.warning(f'还原卡数据失败 [{key}]: {error}')
+        return None
+
+
+def person_key_of(value) -> str | None:
+    """任意卡表示 → ``'id:age'``；无法识别返回 ``None``。"""
+    if isinstance(value, dict):
+        pid, age = value.get('id'), value.get('age')
+        if pid is None or age is None:
+            for name in ('key', 'uid', 'serial'):
+                if value.get(name):
+                    return person_key_of(value[name])
+            return None
+        try:
+            return f'{int(pid)}:{int(age)}'
+        except (TypeError, ValueError):
+            return None
+    if isinstance(value, (list, tuple)) and len(value) >= 2:
+        try:
+            return f'{int(value[0])}:{int(value[1])}'
+        except (TypeError, ValueError):
+            return None
+    if isinstance(value, str):
+        text = value.strip().upper().replace('NO.', '').replace('NO', '').replace('#', '').strip()
+        if ':' in text:
+            left, _, right = text.partition(':')
+            if left.strip().isdigit() and right.strip().isdigit():
+                return f'{int(left)}:{int(right)}'
+        parsed = parse_card_query(text)
+        if parsed and parsed[1] is not None:
+            return f'{parsed[0]}:{parsed[1]}'
+    return None
+
+
+def person_of(value) -> dict | None:
+    """任意卡表示 → 完整 person 字典（走引擎重算，保证字段齐全）。"""
+    if isinstance(value, dict) and value.get('name') and value.get('attributes'):
+        key = person_key_of(value)
+        person = _load_person_cached(key) if key else None
+        if person is not None:
+            merged = dict(person)
+            for extra_key in ('collectIndex', 'collectAt', 'wishId'):
+                if extra_key in value:
+                    merged[extra_key] = value[extra_key]
+            return merged
+        return value
+    key = person_key_of(value)
+    return _load_person_cached(key) if key else None
+
+
+def parse_card_query(text) -> tuple[int, int | None] | None:
+    """解析 ``/查卡`` 的输入：``0017252811549-0329``、``17252811549:329``、``17252811549``。"""
+    if not isinstance(text, str):
+        return None
+    raw = text.strip().upper().replace('NO.', '').replace('NO', '').replace('#', '').strip()
+    if not raw:
+        return None
+    for sep in (':', '-', '_'):
+        if sep in raw:
+            left, _, right = raw.partition(sep)
+            left, right = left.strip(), right.strip()
+            if left.isdigit() and right.isdigit():
+                return int(left), int(right)
+    if raw.isdigit():
+        return int(raw), None
+    return None
+
+
+def _card_keys(save: dict) -> list[str]:
+    """存档里的卡键列表（正式 schema 的 ``keys`` 优先，骨架 ``cards`` 兜底）。"""
+    if not isinstance(save, dict):
+        return []
+    keys = save.get('keys')
+    if isinstance(keys, list):
+        return [key for key in keys if isinstance(key, str)]
+    cards = save.get('cards')
+    if isinstance(cards, dict):
+        return [str(key) for key in cards]
+    return []
+
+
+def _collect_index_lookup(save: dict) -> dict[str, int]:
+    """``{卡键: 收藏序号}``，序号从 1 开始（= 收藏顺序）。"""
+    lookup: dict[str, int] = {}
+    for index, key in enumerate(_card_keys(save)):
+        lookup[key] = index + 1
+    cards = save.get('cards') if isinstance(save, dict) else None
+    if isinstance(cards, dict):
+        for key, entry in cards.items():
+            if isinstance(entry, dict) and entry.get('collectIndex') and key not in lookup:
+                try:
+                    lookup[str(key)] = int(entry['collectIndex'])
+                except (TypeError, ValueError):
+                    continue
+    return lookup
+
+
+def _collect_index_of(save: dict, person) -> int | None:
+    """查一张卡在存档里的收藏序号（没有就 ``None``）。"""
+    return _collect_index_lookup(save).get(person_key_of(person) or '')
+
+
+def _add_to_save(save: dict, persons) -> list[int]:
+    """把卡写进存档，返回各自的收藏序号。
+
+    正式 schema：``save['keys']`` 追加卡键；
+    本插件骨架：``save['cards']`` 追加记录。两条路径都只是"加一张卡"，
+    不做保底/奖杯以外的记账（那些属于玩法模块）。
+    """
+    indexes: list[int] = []
+    keys = save.get('keys')
+    if isinstance(keys, list):
+        for person in persons:
+            key = person_key_of(person)
+            if not key:
+                continue
+            if key not in keys:
+                keys.append(key)
+            person['collectIndex'] = keys.index(key) + 1
+            indexes.append(person['collectIndex'])
+        return indexes
+    cards = save.get('cards')
+    if not isinstance(cards, dict):
+        cards = save['cards'] = {}
+    now = int(time.time() * 1000)
+    for person in persons:
+        key = person_key_of(person)
+        if not key:
+            continue
+        entry = cards.get(key)
+        if not isinstance(entry, dict):
+            entry = cards[key] = {
+                'id': int(person['id']),
+                'age': int(person['age']),
+                'tier': int(person.get('tier') or 0),
+                'score': int(person.get('score') or 0),
+                'wishId': int(person.get('wishId') or 0),
+                'collectIndex': len(cards) + 1,
+                'collectAt': now,
+            }
+        person['collectIndex'] = int(entry.get('collectIndex') or 0)
+        indexes.append(person['collectIndex'])
+    return indexes
+
+
+# ---------------------------------------------------------------------------
+# 降级抽卡（玩法模块未就绪时的演示实现）
+# ---------------------------------------------------------------------------
+
+
+def _random_person(seed, index: int = 0) -> dict | None:
+    """用引擎随机生成一张卡（与抽卡算法无关，仅用于接入期预览）。"""
+    rng = random.Random(f'{seed}:{index}')
+    for _ in range(6):
+        person_id = rng.randrange(1, int(game_data.TOTAL))
+        try:
+            person = identity.snapshot(identity.identity_of(person_id), rng.randrange(0, 720))
+        except Exception as error:
+            runtime.log.warning(f'随机卡生成失败 [{person_id}]: {error}')
+            continue
+        if person:
+            return person
+    return None
+
+
+def random_person(seed=None, index: int = 0) -> dict | None:
+    """随机取一张卡（Web 预览页"随机 10 张"用；与抽卡算法无关）。"""
+    return _random_person(seed if seed is not None else time.time_ns(), index)
+
+
+def _degraded_draw(save: dict, count: int, user_id, pack_key: str | None):
+    """模块缺失时的演示抽卡：随机出 ``count`` 张卡，并推进等级充能。"""
+    count = max(1, min(10, int(count or 1)))
+    persons = []
+    for index in range(count):
+        person = _random_person(f'{user_id}:{pack_key}:{time.time_ns()}', index)
+        if person:
+            persons.append(person)
+    level_up = apply_level_growth(save, persons)
+    return persons, level_up
+
+
+def apply_level_growth(save: dict, persons) -> dict | None:
+    """按稀有度推进等级充能（``game.level`` 就绪时就是真实数值）。"""
+    level_module = module('level')
+    if level_module is None or not hasattr(level_module, 'apply_exp') or not persons:
+        return None
+    state = save.get('level') if isinstance(save.get('level'), dict) else {}
+    state = {'lv': int(state.get('lv') or 1),
+             'charge': int(state.get('charge') or 0),
+             'tints': list(state.get('tints') or [])}
+    try:
+        outcome = level_module.apply_exp(state, [int(p.get('tier') or 0) for p in persons])
+    except Exception as error:
+        runtime.log.warning(f'等级推进失败: {error}')
+        return None
+    new_level = {'lv': int(outcome.get('lv', state['lv'])),
+                 'charge': int(outcome.get('charge', state['charge']))}
+    if outcome.get('tints'):
+        new_level['tints'] = list(outcome['tints'])
+    save['level'] = new_level
+    save['chests'] = int(save.get('chests') or 0) + int(outcome.get('chests') or 0)
+    return outcome
+
+
+# ---------------------------------------------------------------------------
+# 抽卡
+# ---------------------------------------------------------------------------
+
+
+def pack_with_size(pack_key: str, count: int | None) -> str:
+    """``'base:1'`` + 张数 5 → ``'base:5'``；张数不合法时保持原样。"""
+    kind = str(pack_key).split(':')[0]
+    try:
+        size = int(count or 0)
+    except (TypeError, ValueError):
+        return pack_key
+    if size <= 0:
+        return pack_key
+    if size not in PACK_SIZES:
+        size = max(1, min(10, size))
+        size = min(PACK_SIZES, key=lambda value: abs(value - size))
+    return f'{kind}:{size}'
+
+
+def open_pack(user_id, pack_key: str | None = None, count: int | None = None) -> dict:
+    """开卡包。
+
+    参数
+    ----
+    user_id : 存档用户
+    pack_key : ``'base:5'`` / ``'cnRare:1'``；``None`` 用存档里的当前卡包
+    count : 想开几张（1/3/5/10）；``None`` 时取配置 ``gameplay.base_pack_size``（0 → 按卡包自带张数）
+
+    返回
+    ----
+    ``{'ok', 'cards': [person...], 'save': dict, 'level_up': dict|None,
+       'collect': [收藏序号...], 'pack': 'kind:N', 'degraded', 'reason', 'detail'}``
+
+    降级
+    ----
+    ``game.packs`` 缺失 → 用引擎随机生成演示卡（``degraded=True``），
+    并把这批卡记进存档（正式 schema 记 ``keys``，骨架记 ``cards``），
+    这样图鉴/等级等界面在没有玩法模块时也能有内容可看。
+    """
+    started = time.time()
+    with store.with_lock(user_id):
+        save = store.get_save(user_id)
+        packs = module('packs')
+        target = pack_key or current_pack(user_id)
+        if count is None:
+            try:
+                count = int(runtime.config_get('gameplay.base_pack_size', 5) or 0)
+            except (TypeError, ValueError):
+                count = 0
+        target = pack_with_size(target, count)
+        collect: list[int] = []
+        if packs is not None:
+            fn = (getattr(packs, 'open_pack', None)
+                  or getattr(packs, 'draw_pack', None)
+                  or getattr(packs, 'open', None))
+            if fn is None:
+                result = _pending(cards=[], save=save, level_up=None, collect=[])
+                result['detail'] = 'game.packs 没有 open_pack 函数'
+            else:
+                try:
+                    raw = _call(fn, {
+                        'pack_key': target, 'pack': target, 'key': target,
+                        'save': save, 'data': save, 'state': save, 'save_state': save,
+                        'user_id': user_id, 'uid': user_id,
+                        'count': count or None, 'size': count or None, 'n': count or None,
+                        'now_ms': int(time.time() * 1000),
+                    })
+                    result = _normalize_pack(raw, save)
+                    result['pack'] = target
+                    if result.get('save') is not None:
+                        result['save'] = store.put_save(user_id, result['save'])
+                except Exception as error:
+                    runtime.log.exception('开包失败')
+                    result = _failed(error, cards=[], save=save, level_up=None, collect=[])
+        else:
+            persons, level_up = _degraded_draw(save, count or 1, user_id, target)
+            collect = _add_to_save(save, persons)
+            save['draws'] = int(save.get('draws') or 0) + 1
+            store.put_save(user_id, save)
+            result = {
+                'ok': bool(persons), 'reason': None if persons else 'error', 'detail': None,
+                'degraded': True, 'cards': persons, 'save': save,
+                'level_up': level_up, 'collect': collect, 'pack': target,
+            }
+        result.setdefault('pack', target)
+        result['elapsed_ms'] = int((time.time() - started) * 1000)
+        return result
+
+
+def _normalize_pack(raw, save: dict) -> dict:
+    """把玩法模块的返回值整理成统一结构。"""
+    cards = []
+    provided_save = None
+    level_up = None
+    pack_key = None
+    if isinstance(raw, dict):
+        for name in ('cards', 'drawn', 'people', 'persons', 'results'):
+            if isinstance(raw.get(name), (list, tuple)):
+                cards = list(raw[name])
+                break
+        for name in ('save', 'state', 'save_state'):
+            if isinstance(raw.get(name), dict):
+                provided_save = raw[name]
+                break
+        level_up = raw.get('level_up') or raw.get('levelUp') or raw.get('level')
+        pack_key = raw.get('pack') or raw.get('pack_key')
+    elif isinstance(raw, (list, tuple)):
+        cards = list(raw)
+    persons = [person for person in (person_of(item) for item in cards) if person]
+    final_save = provided_save if provided_save is not None else save
+    collect: list[int] = []
+    if provided_save is None and persons:
+        collect = _add_to_save(final_save, persons)
+        if level_up is None:
+            level_up = apply_level_growth(final_save, persons)
+    return {
+        'ok': bool(persons),
+        'reason': None if persons else 'error',
+        'detail': None if persons else '玩法模块没有返回卡牌',
+        'degraded': False,
+        'cards': persons,
+        'save': final_save,
+        'level_up': level_up,
+        'collect': collect,
+        'pack': pack_key,
+    }
+
+
+# ---------------------------------------------------------------------------
+# 市场
+# ---------------------------------------------------------------------------
+
+
+_SHELF_TIERS = {'normal': 0, 'blue': 1, 'purple': 2, 'gold': 3}
+
+
+def _offers_of(result) -> list[dict]:
+    """把市场模块的返回值整理成报价列表。"""
+    raw_offers = []
+    if isinstance(result, dict):
+        for name in ('offers', 'shelf', 'slots', 'items'):
+            if isinstance(result.get(name), (list, tuple)):
+                raw_offers = list(result[name])
+                break
+    elif isinstance(result, (list, tuple)):
+        raw_offers = list(result)
+    offers = []
+    for index, raw in enumerate(raw_offers):
+        if isinstance(raw, str):
+            raw = {'pack': raw}
+        if not isinstance(raw, dict):
+            continue
+        key = raw.get('pack') or raw.get('key') or raw.get('pack_key')
+        info = game_data.PACK_KINDS.get(str(key).split(':')[0]) or {}
+        shelf = raw.get('shelf') or info.get('shelf') or 'normal'
+        offers.append({
+            'index': int(raw.get('index', index)),
+            'key': key,
+            'kind': str(key).split(':')[0] if key else None,
+            'name': raw.get('name') or info.get('name') or str(key or '卡包'),
+            'shelf': shelf,
+            'tier': int(raw.get('tier', _SHELF_TIERS.get(shelf, 0))),
+            'free': bool(raw.get('free')),
+            'claimed': bool(raw.get('claimed')),
+            'count': raw.get('count') or raw.get('cards'),
+            'note': raw.get('note') or '',
+        })
+    return offers
+
+
+def get_market(user_id, now_ms: int | None = None) -> dict:
+    """读市场货架状态（15 分钟一个 slot）。
+
+    返回 ``{'ok', 'offers': [...], 'refresh_at', 'base_available', 'base_ready_at',
+    'gold_available', 'degraded', 'reason'}``；``refresh_at`` 为下一个 slot 的毫秒时间戳。
+    降级：``game.market`` 缺失时 ``ok=False, reason='pending'``，``offers`` 为空。
+    """
+    market = module('market')
+    if market is None:
+        return _pending(offers=[], refresh_at=None, base_available=False, gold_available=False)
+    save = store.get_save(user_id)
+    fn = getattr(market, 'market_state', None) or getattr(market, 'state', None)
+    if fn is None:
+        result = _pending(offers=[])
+        result['detail'] = 'game.market 没有 market_state 函数'
+        return result
+    try:
+        raw = _call(fn, {'save': save, 'data': save, 'state': save, 'save_state': save,
+                         'user_id': user_id, 'uid': user_id,
+                         'now_ms': now_ms if now_ms is not None else int(time.time() * 1000),
+                         'now': now_ms})
+    except Exception as error:
+        runtime.log.exception('读取市场失败')
+        return _failed(error, offers=[])
+    offers = _offers_of(raw)
+    payload = raw if isinstance(raw, dict) else {}
+    return {
+        'ok': True, 'reason': None, 'detail': None, 'degraded': False,
+        'offers': offers,
+        'refresh_at': (payload.get('refresh_at') or payload.get('next_refresh')
+                       or payload.get('nextRefresh') or payload.get('slot_end')),
+        'base_available': bool(payload.get('base_available', payload.get('baseFree', True))),
+        'base_ready_at': payload.get('base_ready_at') or payload.get('baseCool'),
+        'gold_available': bool(payload.get('gold_available', payload.get('goldFree', False))),
+        'save': save,
+    }
+
+
+def claim_offer(user_id, index: int, now_ms: int | None = None) -> dict:
+    """领取货架上的第 ``index`` 个报价。
+
+    返回 ``{'ok', 'cards': [person...], 'save', 'pack', 'degraded', 'reason'}``。
+    降级：``game.market`` 缺失时 ``reason='pending'``。
+    """
+    market = module('market')
+    if market is None:
+        return _pending(cards=[], pack=None)
+    fn = getattr(market, 'claim_offer', None)
+    if fn is None:
+        result = _pending(cards=[], pack=None)
+        result['detail'] = 'game.market 没有 claim_offer 函数'
+        return result
+    with store.with_lock(user_id):
+        save = store.get_save(user_id)
+        try:
+            raw = _call(fn, {'save': save, 'data': save, 'state': save, 'save_state': save,
+                             'user_id': user_id, 'uid': user_id, 'index': int(index),
+                             'i': int(index), 'slot': int(index),
+                             'now_ms': now_ms if now_ms is not None else int(time.time() * 1000)})
+        except Exception as error:
+            runtime.log.exception('领取报价失败')
+            return _failed(error, cards=[], pack=None)
+        result = _normalize_claim(raw, save)
+        if result.get('save') is not None:
+            result['save'] = store.put_save(user_id, result['save'])
+        return result
+
+
+def _normalize_claim(raw, save: dict) -> dict:
+    """领取类结果统一化（市场 / 礼物共用）。"""
+    cards = []
+    provided_save = None
+    pack_key = None
+    ok = True
+    reason = None
+    if isinstance(raw, dict):
+        for name in ('cards', 'drawn', 'people', 'persons'):
+            if isinstance(raw.get(name), (list, tuple)):
+                cards = list(raw[name])
+                break
+        for name in ('save', 'state', 'save_state'):
+            if isinstance(raw.get(name), dict):
+                provided_save = raw[name]
+                break
+        pack_key = raw.get('pack') or raw.get('pack_key')
+        ok = bool(raw.get('ok', True))
+        reason = raw.get('reason')
+    elif isinstance(raw, (list, tuple)):
+        cards = list(raw)
+    elif raw is None:
+        ok, reason = False, 'error'
+    persons = [person for person in (person_of(item) for item in cards) if person]
+    final_save = provided_save if provided_save is not None else save
+    if provided_save is None and persons:
+        _add_to_save(final_save, persons)
+    return {'ok': ok, 'reason': reason, 'detail': None, 'degraded': False,
+            'cards': persons, 'save': final_save, 'pack': pack_key}
+
+
+def claim_base(user_id) -> dict:
+    """领取免费基础包（5 分钟冷却）。返回结构同 :func:`claim_offer`。"""
+    return _claim_simple(user_id, 'claim_base')
+
+
+def claim_gold(user_id) -> dict:
+    """领取等级黄金包（免费额度跟随等级里程碑）。返回结构同 :func:`claim_offer`。"""
+    return _claim_simple(user_id, 'claim_gold')
+
+
+def _claim_simple(user_id, name: str) -> dict:
+    market = module('market')
+    if market is None:
+        return _pending(cards=[], pack=None)
+    fn = getattr(market, name, None)
+    if fn is None:
+        result = _pending(cards=[], pack=None)
+        result['detail'] = f'game.market 没有 {name} 函数'
+        return result
+    with store.with_lock(user_id):
+        save = store.get_save(user_id)
+        try:
+            raw = _call(fn, {'save': save, 'data': save, 'state': save, 'save_state': save,
+                             'user_id': user_id, 'uid': user_id,
+                             'now_ms': int(time.time() * 1000)})
+        except Exception as error:
+            runtime.log.exception(f'{name} 失败')
+            return _failed(error, cards=[], pack=None)
+        result = _normalize_claim(raw, save)
+        if result.get('save') is not None:
+            result['save'] = store.put_save(user_id, result['save'])
+        return result
+
+
+# ---------------------------------------------------------------------------
+# 卡包列表
+# ---------------------------------------------------------------------------
+
+
+def list_packs(user_id) -> list[dict]:
+    """卡包清单（含拥有数量与是否为当前卡包）。
+
+    返回 ``[{'key','name','shelf','tier','owned','current'}]``，``key`` 是
+    ``packdata/packs.json`` 的卡包 key（不含 ``:张数``）。
+    降级：``game.packs`` 缺失时直接读 ``packdata/packs.json``（数据是真的，
+    只是"拥有数量"取自存档里的 ``packs`` 记录）。
+    """
+    save = store.get_save(user_id)
+    packs = module('packs')
+    owned: dict = {}
+    if packs is not None:
+        try:
+            fn = getattr(packs, 'owned_keys', None) or getattr(packs, 'owned', None)
+            if fn is not None:
+                raw = _call(fn, {'save': save, 'data': save, 'state': save,
+                                 'save_state': save, 'user_id': user_id})
+                if isinstance(raw, dict):
+                    owned = raw
+                elif isinstance(raw, (list, tuple)):
+                    owned = {str(key): 1 for key in raw}
+        except Exception as error:
+            runtime.log.warning(f'读取卡包拥有情况失败: {error}')
+    if not owned:
+        save_packs = save.get('packs')
+        if isinstance(save_packs, dict):
+            for key, value in save_packs.items():
+                kind = str(key).split(':')[0]
+                try:
+                    owned[kind] = owned.get(kind, 0) + int(value or 0)
+                except (TypeError, ValueError):
+                    continue
+        elif isinstance(save_packs, (list, tuple)):
+            owned = {str(key).split(':')[0]: 1 for key in save_packs}
+    current = current_pack(user_id).split(':')[0]
+    items = []
+    for key, info in game_data.PACK_KINDS.items():
+        try:
+            owned_count = int(owned.get(key) or 0)
+        except (TypeError, ValueError):
+            owned_count = 0
+        items.append({
+            'key': key,
+            'name': info.get('name') or key,
+            'shelf': info.get('shelf') or 'normal',
+            'tier': _SHELF_TIERS.get(info.get('shelf') or 'normal', 0),
+            'owned': owned_count,
+            'current': key == current,
+        })
+    return items
+
+
+def current_pack(user_id) -> str:
+    """当前卡包（``'base:5'`` 这种带张数的完整 key；缺失时 ``'base:1'``）。"""
+    save = store.get_save(user_id)
+    for name in ('currentPack', 'current_pack', 'pack'):
+        value = save.get(name)
+        if isinstance(value, str) and str(value).split(':')[0] in game_data.PACK_KINDS:
+            return value
+    packs = save.get('packs')
+    if isinstance(packs, dict):
+        current = packs.get('current') or packs.get('pack')
+        if isinstance(current, str) and str(current).split(':')[0] in game_data.PACK_KINDS:
+            return current
+    return 'base:1'
+
+
+def set_current_pack(user_id, pack_key: str) -> dict:
+    """切换当前卡包（写 ``save['currentPack']``，与原始存档字段一致）。
+
+    原版只允许切换到**已拥有**的卡包（``save['packs']`` 里有剩余数量），
+    因此这里先校验拥有情况，再挑同品类里张数最多的那一档。
+
+    返回 ``{'ok': bool, 'reason': None|'invalid'|'not_owned', 'current': 'kind:N'}``。
+    """
+    kind = str(pack_key).split(':')[0]
+    target = str(pack_key) if ':' in str(pack_key) else f'{kind}:1'
+    if kind not in game_data.PACK_KINDS:
+        return {'ok': False, 'reason': 'invalid', 'current': current_pack(user_id)}
+    with store.with_lock(user_id):
+        save = store.get_save(user_id)
+        owned = save.get('packs') if isinstance(save.get('packs'), dict) else {}
+        if owned:
+            if not int(owned.get(target) or 0):
+                same_kind = [key for key, count in owned.items()
+                             if str(key).split(':')[0] == kind and int(count or 0) > 0]
+                if not same_kind:
+                    return {'ok': False, 'reason': 'not_owned', 'current': current_pack(user_id)}
+                same_kind.sort(key=lambda key: -int(str(key).split(':')[1] or 1))
+                target = same_kind[0]
+        save['currentPack'] = target
+        store.put_save(user_id, save)
+    return {'ok': True, 'reason': None, 'current': target}
+
+
+# ---------------------------------------------------------------------------
+# 图鉴 / 奖杯 / 等级 / 我的
+# ---------------------------------------------------------------------------
+
+
+def binder(user_id, tier=None, page: int = 0, size: int = 12) -> dict:
+    """图鉴分页。
+
+    参数
+    ----
+    tier : ``None`` 全部 / ``0..4`` 稀有度索引 / ``str`` 稀有度键（``N``/``R``/``SR``/``SSR``/``UR``）
+    page : 从 0 开始
+    size : 每页条数
+
+    返回 ``{'ok','entries':[{'person','collectIndex'}],'total','page','pages','tier','degraded'}``
+    降级：``game.collection`` 缺失时直接读存档的卡键列表（用户真实收藏）。
+    """
+    tier_index = _tier_index(tier)
+    save = store.get_save(user_id)
+    collection = module('collection')
+    degraded = True
+    if collection is not None:
+        fn = (getattr(collection, 'binder', None) or getattr(collection, 'list_cards', None)
+              or getattr(collection, 'binder_page', None))
+        if fn is not None:
+            try:
+                raw = _call(fn, {'save': save, 'data': save, 'state': save, 'save_state': save,
+                                 'user_id': user_id, 'tier': tier_index, 'tier_key': tier,
+                                 'page': page, 'size': size, 'offset': page * size,
+                                 'limit': size})
+                normalized = _normalize_binder(raw, tier_index, page, size)
+                if normalized is not None:
+                    normalized['degraded'] = False
+                    return normalized
+            except Exception as error:
+                runtime.log.warning(f'图鉴模块调用失败，改用存档直读: {error}')
+    lookup = _collect_index_lookup(save)
+    entries = []
+    for key in _card_keys(save):
+        person = _load_person_cached(key)
+        if not person:
+            continue
+        if tier_index is not None and int(person.get('tier') or 0) != tier_index:
+            continue
+        entries.append({'person': person, 'collectIndex': lookup.get(key)})
+    entries.sort(key=lambda item: -int(item['person'].get('score') or 0))
+    total = len(entries)
+    pages = max(1, (total + size - 1) // size)
+    page = max(0, min(pages - 1, int(page or 0)))
+    tiers = [0, 0, 0, 0, 0]
+    for entry in entries:
+        tier_value = int(entry['person'].get('tier') or 0)
+        if 0 <= tier_value < 5:
+            tiers[tier_value] += 1
+    return {'ok': True, 'reason': None, 'detail': None, 'degraded': degraded,
+            'entries': entries[page * size:(page + 1) * size], 'total': total,
+            'page': page, 'pages': pages, 'tier': tier_index, 'counts': tiers}
+
+
+def _tier_index(tier):
+    """稀有度键 → 索引（``'SR'`` → 2）；已经是数字则直接返回。"""
+    if tier is None or isinstance(tier, bool):
+        return None
+    if isinstance(tier, int):
+        return tier if 0 <= tier <= 4 else None
+    text = str(tier).strip().upper()
+    if text.isdigit():
+        value = int(text)
+        return value if 0 <= value <= 4 else None
+    for index, rarity in enumerate(game_data.RARITIES):
+        if text in {str(rarity.get('key', '')).upper(), str(rarity.get('short', '')).upper()}:
+            return index
+    return None
+
+
+def _normalize_binder(raw, tier_index, page, size):
+    """图鉴模块返回值统一化；结构不符时返回 ``None`` 交给本地实现。
+
+    兼容两种条目结构：``{'person': {...}, 'collectIndex': n}`` 与直接是 person 字典。
+    """
+    if isinstance(raw, dict):
+        items = raw.get('entries') or raw.get('items') or raw.get('cards')
+        if not isinstance(items, (list, tuple)):
+            return None
+    elif isinstance(raw, (list, tuple)):
+        items = raw
+    else:
+        return None
+    entries = []
+    for item in items:
+        collect_index = None
+        if isinstance(item, dict) and isinstance(item.get('person'), dict):
+            person = person_of(item['person'])
+            collect_index = item.get('collectIndex', item['person'].get('collectIndex'))
+        else:
+            person = person_of(item)
+            collect_index = item.get('collectIndex') if isinstance(item, dict) else None
+        if not person:
+            continue
+        entries.append({'person': person, 'collectIndex': collect_index})
+    total = int(raw.get('total')) if isinstance(raw, dict) and raw.get('total') is not None else len(entries)
+    pages = max(1, (total + size - 1) // size)
+    counts = raw.get('counts') if isinstance(raw, dict) else None
+    return {'ok': True, 'reason': None, 'detail': None,
+            'entries': entries, 'total': total, 'page': int(page or 0),
+            'pages': int(raw.get('pages') or pages) if isinstance(raw, dict) else pages,
+            'tier': tier_index, 'counts': counts}
+
+
+def trophies(user_id) -> dict:
+    """奖杯列表。
+
+    返回 ``{'ok','items':[{'track','name','level','value','target','done'}],
+    'done','total','degraded','reason'}``。
+    降级：``game.trophy`` 缺失时展示存档里已有的奖杯计数（``save['trophy']['n']``）。
+    """
+    save = store.get_save(user_id)
+    trophy = module('trophy')
+    if trophy is not None:
+        fn = (getattr(trophy, 'trophies', None) or getattr(trophy, 'state', None)
+              or getattr(trophy, 'list_trophies', None))
+        if fn is not None:
+            try:
+                raw = _call(fn, {'save': save, 'data': save, 'state': save,
+                                 'save_state': save, 'user_id': user_id})
+                items = _normalize_trophies(raw)
+                if items is not None:
+                    done = sum(1 for item in items if item.get('done'))
+                    return {'ok': True, 'reason': None, 'detail': None, 'degraded': False,
+                            'items': items, 'done': done, 'total': len(items)}
+            except Exception as error:
+                runtime.log.warning(f'奖杯模块调用失败，改用存档直读: {error}')
+    state = save.get('trophy') if isinstance(save.get('trophy'), dict) else {}
+    counters = state.get('n') if isinstance(state.get('n'), dict) else {}
+    items = [{'track': str(key), 'name': str(key), 'level': 0,
+              'value': int(value or 0), 'target': None, 'done': False}
+             for key, value in counters.items()
+             if isinstance(value, (int, float))]
+    items.sort(key=lambda item: -item['value'])
+    return {'ok': True, 'reason': None, 'detail': None, 'degraded': True,
+            'items': items, 'done': 0, 'total': len(items)}
+
+
+def _normalize_trophies(raw):
+    """把各种奖杯结构整理成 ``[{track,name,level,value,target,done}]``。"""
+    if isinstance(raw, dict):
+        if isinstance(raw.get('items'), (list, tuple)):
+            source = list(raw['items'])
+        else:
+            source = [{'track': str(key), 'value': value} for key, value in raw.items()
+                      if isinstance(value, (int, float))]
+    elif isinstance(raw, (list, tuple)):
+        source = list(raw)
+    else:
+        return None
+    items = []
+    for entry in source:
+        if isinstance(entry, str):
+            entry = {'track': entry}
+        if not isinstance(entry, dict):
+            continue
+        level = int(entry.get('level') or entry.get('tier') or 0)
+        count = int(entry.get('count') or entry.get('value') or 0)
+        target = entry.get('target')
+        track = str(entry.get('track') or entry.get('key') or entry.get('name') or '')
+        items.append({
+            'track': track,
+            'name': str(entry.get('name') or entry.get('title') or track),
+            'level': level,
+            'value': count,
+            'target': int(target) if isinstance(target, (int, float)) else None,
+            'done': bool(entry.get('done') or (isinstance(target, (int, float))
+                                               and count >= target)),
+        })
+    return items
+
+
+def level_info(user_id) -> dict:
+    """等级与充能进度。
+
+    返回 ``{'ok','lv','charge','cells','tints','chests','weights','progress','degraded'}``；
+    ``weights`` 是当前等级下 5 档稀有度的权重（``game.level`` 就绪时是真实值）。
+    """
+    save = store.get_save(user_id)
+    state = save.get('level') if isinstance(save.get('level'), dict) else {}
+    lv = int(state.get('lv') or 1)
+    charge = int(state.get('charge') or 0)
+    tints = list(state.get('tints') or [])
+    level_module = module('level')
+    cells = int(getattr(level_module, 'LEVEL_CELLS', 10) or 10) if level_module else 10
+    weights = None
+    if level_module is not None:
+        try:
+            weights = [float(value) for value in level_module.level_weights(lv)]
+        except Exception as error:
+            runtime.log.warning(f'等级权重计算失败: {error}')
+    return {
+        'ok': True, 'reason': None, 'detail': None, 'degraded': level_module is None,
+        'lv': lv, 'charge': max(0, min(cells, charge)), 'cells': cells,
+        'tints': tints, 'chests': int(save.get('chests') or 0),
+        'weights': weights, 'progress': round(min(1.0, charge / cells), 3) if cells else 0.0,
+    }
+
+
+def profile(user_id) -> dict:
+    """``/我的`` 用的个人统计（``game.collection.stats`` 就绪时口径与原版一致）。"""
+    save = store.get_save(user_id)
+    tiers = [0, 0, 0, 0, 0]
+    best = None
+    for key in _card_keys(save):
+        person = _load_person_cached(key)
+        if not person:
+            continue
+        tier = int(person.get('tier') or 0)
+        if 0 <= tier < len(tiers):
+            tiers[tier] += 1
+        if best is None or int(person.get('score') or 0) > int(best.get('score') or 0):
+            best = person
+    level = level_info(user_id)
+    extra = None
+    collection = module('collection')
+    if collection is not None and hasattr(collection, 'stats'):
+        try:
+            extra = collection.stats(save)
+        except Exception as error:
+            runtime.log.warning(f'收藏统计失败: {error}')
+    return {
+        'ok': True, 'reason': None, 'detail': None, 'degraded': level['degraded'],
+        'total': len(_card_keys(save)), 'tiers': tiers, 'best': best,
+        'lv': level['lv'], 'charge': level['charge'], 'cells': level['cells'],
+        'chests': level['chests'], 'draws': int(save.get('draws') or 0),
+        'gifted': len(save.get('gifted') or []) if isinstance(save.get('gifted'), list) else 0,
+        'packs': save.get('packs') if isinstance(save.get('packs'), dict) else {},
+        'stats': extra,
+        'save': save,
+    }
+
+
+# ---------------------------------------------------------------------------
+# 礼物与分享
+# ---------------------------------------------------------------------------
+
+
+def share_code(user_id, uid) -> str:
+    """给一张卡生成礼物码（25 位 base32，5×5 分组）。
+
+    ``uid`` 可以是卡数据、``'id:age'`` 或卡牌编号；无法识别或礼物模块缺失时返回 ``''``。
+    """
+    person = person_of(uid)
+    if person is None:
+        return ''
+    gift = module('gift')
+    if gift is None or not hasattr(gift, 'encode'):
+        return ''
+    try:
+        return str(gift.encode(person))
+    except Exception as error:
+        runtime.log.warning(f'生成礼物码失败: {error}')
+        return ''
+
+
+def claim_gift(user_id, code: str) -> dict:
+    """用礼物码领一张卡（原版 ``redeemGift`` + ``confirmGift`` 的等价实现）。
+
+    与原版一致：每日上限 ``gift.daily_limit``（默认 3）、同一张卡不能重复领、
+    愿望随礼物码一起带过来（写入 ``save['cardWishes']``）、并推进等级充能。
+
+    返回 ``{'ok','person','save','added','daily_used','daily_limit','degraded','reason'}``；
+    ``reason`` 可能是 ``'pending'``（礼物模块缺失）/ ``'invalid'``（码不合法）/ ``'owned'``。
+    """
+    gift = module('gift')
+    if gift is None or not hasattr(gift, 'decode'):
+        return _pending(person=None, added=False, daily_used=0, daily_limit=0)
+    try:
+        decoded = gift.decode(code)
+    except Exception as error:
+        runtime.log.warning(f'礼物码解析失败: {error}')
+        decoded = None
+    if not decoded:
+        return {'ok': False, 'reason': 'invalid', 'detail': None, 'degraded': False,
+                'person': None, 'added': False, 'daily_used': 0, 'daily_limit': 0}
+    person = person_of(decoded)
+    if person is None:
+        return {'ok': False, 'reason': 'invalid', 'detail': 'decode 结果无法还原卡牌',
+                'degraded': False, 'person': None, 'added': False,
+                'daily_used': 0, 'daily_limit': 0}
+    limit = int(runtime.config_get('gift.daily_limit', 3) or 0)
+    wish = decoded.get('wish') if isinstance(decoded, dict) else None
+    if wish:
+        wishes = module('wishes')
+        if wishes is not None and hasattr(wishes, 'apply_wish'):
+            try:
+                person = wishes.apply_wish(person, wish)
+            except Exception as error:
+                runtime.log.warning(f'礼物愿望应用失败: {error}')
+    with store.with_lock(user_id):
+        save = store.get_save(user_id)
+        today = time.strftime('%Y-%m-%d')
+        day = save.get('giftDay') if isinstance(save.get('giftDay'), dict) else None
+        if not day or day.get('day') != today:
+            day = {'day': today, 'count': 0}
+            save['giftDay'] = day
+        used = int(day.get('count') or 0)
+        base = {'person': person, 'save': save, 'added': False,
+                'daily_used': used, 'daily_limit': limit, 'degraded': False}
+        if limit and used >= limit:
+            return {'ok': False, 'reason': 'limit', 'detail': None, **base}
+        key = person_key_of(person)
+        owned = key in _card_keys(save)
+        if owned and isinstance(save.get('keys'), list):
+            return {'ok': False, 'reason': 'owned', 'detail': None, **base}
+        _add_to_save(save, [person])
+        if isinstance(save.get('keys'), list):
+            if wish and int(wish) != int(person.get('wishId') or 0):
+                wishes_map = save.get('cardWishes')
+                if not isinstance(wishes_map, dict):
+                    wishes_map = save['cardWishes'] = {}
+                wishes_map[key] = int(wish)
+            gifted = save.get('gifted')
+            if not isinstance(gifted, list):
+                gifted = save['gifted'] = []
+            gifted.append(key)
+        day['count'] = used + 1
+        trophy_state = save.get('trophy')
+        if isinstance(trophy_state, dict):
+            counters = trophy_state.get('n')
+            if isinstance(counters, dict):
+                counters['gifts'] = int(counters.get('gifts') or 0) + 1
+        apply_level_growth(save, [person])
+        save = store.put_save(user_id, save)
+    return {'ok': True, 'reason': None, 'detail': None, 'degraded': False,
+            'person': person, 'save': save, 'added': True,
+            'daily_used': used + 1, 'daily_limit': limit}
+
+
+def gift_bits(code: str):
+    """礼物码 → 125 位（分享卡水印用）；模块缺失返回 ``None``。"""
+    gift = module('gift')
+    if gift is None:
+        return None
+    try:
+        fn = getattr(gift, 'watermark_bits', None) or getattr(gift, 'bits', None)
+        return fn(code) if fn else None
+    except Exception as error:
+        runtime.log.warning(f'礼物码位图失败: {error}')
+        return None
+
+
+# ---------------------------------------------------------------------------
+# 查卡
+# ---------------------------------------------------------------------------
+
+
+def find_card(user_id, serial_or_uid) -> dict:
+    """按卡牌编号 / ``id:age`` 查一张卡。
+
+    返回 ``{'ok','person','owned','collectIndex','serial','reason'}``；
+    ``owned=False`` 表示这张卡不在该用户收藏里（卡面照样可以算出来）。
+    """
+    parsed = parse_card_query(serial_or_uid) if isinstance(serial_or_uid, str) else None
+    if parsed is None:
+        key = person_key_of(serial_or_uid)
+        parsed = parse_card_query(key) if key else None
+    if parsed is None:
+        return {'ok': False, 'reason': 'invalid', 'detail': None,
+                'person': None, 'owned': False, 'collectIndex': None, 'serial': None}
+    person_id, age = parsed
+    save = store.get_save(user_id)
+    lookup = _collect_index_lookup(save)
+    collection = module('collection')
+    if collection is not None and hasattr(collection, 'find_card'):
+        try:
+            person = collection.find_card(save, serial_or_uid if isinstance(serial_or_uid, str)
+                                          else f'{person_id}:{age}')
+        except Exception as error:
+            runtime.log.warning(f'收藏模块查卡失败，改用本地实现: {error}')
+            person = None
+        if person:
+            key = person_key_of(person)
+            return {'ok': True, 'reason': None, 'detail': None, 'person': person,
+                    'owned': key in lookup, 'collectIndex': lookup.get(key),
+                    'serial': _serial_of(person)}
+    if age is not None:
+        person = _load_person_cached(f'{person_id}:{age}')
+        if person:
+            key = person_key_of(person)
+            return {'ok': True, 'reason': None, 'detail': None, 'person': person,
+                    'owned': key in lookup, 'collectIndex': lookup.get(key),
+                    'serial': _serial_of(person)}
+    best = None
+    for key in _card_keys(save):
+        person = _load_person_cached(key)
+        if person and int(person.get('id') or 0) == person_id:
+            if best is None or int(person.get('score') or 0) > int(best.get('score') or 0):
+                best = person
+    if best is not None:
+        return {'ok': True, 'reason': None, 'detail': None, 'person': best,
+                'owned': True, 'collectIndex': lookup.get(person_key_of(best)),
+                'serial': _serial_of(best)}
+    person = _load_person_cached(f'{person_id}:0')
+    if person is None:
+        return {'ok': False, 'reason': 'invalid', 'detail': None, 'person': None,
+                'owned': False, 'collectIndex': None, 'serial': None}
+    return {'ok': True, 'reason': None, 'detail': None, 'person': person,
+            'owned': False, 'collectIndex': None, 'serial': _serial_of(person)}
+
+
+def _serial_of(person: dict) -> str:
+    """卡牌编号（与卡面一致：11 位人物编号 - 4 位月龄）。"""
+    try:
+        return f"{int(person['id']):011d}-{int(person['age']):04d}"
+    except (KeyError, TypeError, ValueError):
+        return ''
+
+
+def card_fields(person: dict) -> dict:
+    """Web 预览页展示用的字段摘要（稀有度/分数/六维/天赋/愿望/编号）。"""
+    if not isinstance(person, dict):
+        return {}
+    rarity = game_data.RARITIES[int(person.get('tier') or 0)]
+    attributes = person.get('attributes') or []
+    return {
+        'serial': _serial_of(person),
+        'key': person_key_of(person),
+        'name': person.get('name'),
+        'tier': int(person.get('tier') or 0),
+        'rarity': rarity.get('short') or rarity.get('key'),
+        'score': person.get('score'),
+        'role': person.get('role'),
+        'age': person.get('age'),
+        'year': person.get('year'),
+        'era': person.get('era'),
+        'nation': person.get('nation'),
+        'place': person.get('place'),
+        'wish': person.get('wish'),
+        'attributes': [
+            {'name': item.get('name'), 'score': item.get('score'), 'rank': item.get('rank')}
+            for item in attributes if isinstance(item, dict)
+        ],
+        'talents': [
+            {
+                'name': (game_data.ABILITIES[item['i']]['name']
+                         if isinstance(item, dict) and 0 <= int(item.get('i') or 0) < len(game_data.ABILITIES)
+                         else None),
+                'tier': int(item.get('tier') or 0) if isinstance(item, dict) else 0,
+            }
+            for item in (person.get('tags') or [])
+        ],
+        'collectIndex': person.get('collectIndex'),
+    }
+
+
+# ---------------------------------------------------------------------------
+# 存档导入导出（转发给 store，handler 少 import 一层）
+# ---------------------------------------------------------------------------
+
+
+def export_text(user_id) -> str:
+    """导出用户存档文本。"""
+    return store.export_text(user_id)
+
+
+def import_text(user_id, text: str) -> dict:
+    """导入存档文本，返回 ``{'ok','save','reason','detail'}``。"""
+    try:
+        save = store.import_text(user_id, text)
+    except ValueError as error:
+        return {'ok': False, 'reason': 'invalid', 'detail': str(error), 'save': None}
+    except Exception as error:
+        runtime.log.exception('导入存档失败')
+        return {'ok': False, 'reason': 'error', 'detail': str(error), 'save': None}
+    return {'ok': True, 'reason': None, 'detail': None, 'save': save}
+
+
+def reset(user_id) -> dict:
+    """重置用户存档。"""
+    return {'ok': True, 'reason': None, 'detail': None, 'save': store.reset_save(user_id)}
+
+
+def prewarm() -> dict:
+    """暖机：把引擎常用数据表跑一遍（``on_load`` 用）。"""
+    started = time.time()
+    try:
+        person = identity.snapshot(identity.identity_of(17252811549), 329)
+        return {'ok': bool(person), 'name': person.get('name') if person else None,
+                'ms': int((time.time() - started) * 1000)}
+    except Exception as error:
+        runtime.log.warning(f'引擎暖机失败: {error}')
+        return {'ok': False, 'error': str(error), 'ms': int((time.time() - started) * 1000)}

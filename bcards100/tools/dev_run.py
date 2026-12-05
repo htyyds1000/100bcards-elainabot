@@ -1,0 +1,306 @@
+#!/usr/bin/env python3
+"""无 QQ 环境的自测工具：假 event 跑通指令，图片落到 ``data/dev_out/*.png``。
+
+用法（在 elainabot 目录下）::
+
+    PYTHONPATH=/home/dsh/xiuxian/.pylibs python3 plugins/bcards100/tools/dev_run.py --cmd "/帮助"
+    python3 plugins/bcards100/tools/dev_run.py --cmd "/抽卡" --uid dev-user
+    python3 plugins/bcards100/tools/dev_run.py --all          # 一次跑完常用指令
+    python3 plugins/bcards100/tools/dev_run.py --btn "bc:draw"  # 模拟按钮回调
+
+它会把插件模块按框架的方式导入（``core.plugin.context.ctx`` 留空 →
+``runtime`` 自动退化到插件自己的 ``data/``），然后用最小假 event 分发到
+``@handler`` 注册的处理器，最后断言"有图片输出且 > 20KB"。
+"""
+
+from __future__ import annotations
+
+import argparse
+import asyncio
+import os
+import re
+import sys
+import time
+import traceback
+
+# ---- 让脚本能直接运行：把仓库根目录放进 sys.path ----
+REPO_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), '..', '..', '..'))
+if REPO_ROOT not in sys.path:
+    sys.path.insert(0, REPO_ROOT)
+
+PLUGIN_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), '..'))
+#: 图片最小字节数（验收标准：> 20KB 才算真的画出来了）
+MIN_IMAGE_BYTES = 20 * 1024
+
+DEFAULT_COMMANDS = ('/帮助', '/抽卡', '/市场', '/图鉴')
+
+
+# ---------------------------------------------------------------------------
+# 假 event：只实现 handler 真正会用到的字段与方法
+# ---------------------------------------------------------------------------
+
+
+class FakeSender:
+    """``event.sender`` 的最小替身（本插件的 handler 没用到它的网络方法）。"""
+
+    async def upload_media_image(self, *args, **kwargs):
+        return None
+
+    def __getattr__(self, item):
+        async def _missing(*args, **kwargs):
+            return None
+
+        return _missing
+
+
+class FakeEvent:
+    """最小事件对象：足够跑通指令、按钮回调与导出。"""
+
+    def __init__(self, content: str = '', *, uid: str = 'dev-user', group: bool = True,
+                 event_type: str = 'GROUP_AT_MESSAGE_CREATE', owner: bool = True):
+        self.content = content
+        self.raw_content = content
+        self.event_type = event_type
+        self.appid = 'dev-appid'
+        self.user_id = uid
+        self.raw_user_id = uid
+        self.user_openid = uid
+        self.username = '自测用户'
+        self.member_nickname = '自测用户'
+        self.group_id = 'dev-group' if group else None
+        self.is_group = group
+        self.is_direct = not group
+        self.is_channel = False
+        self.is_interaction = event_type == 'INTERACTION_CREATE'
+        self.is_lifecycle = False
+        self.is_bot = False
+        self.is_at_self = group
+        self.chat_type = 'group' if group else 'direct'
+        self.message_id = f'dev-{int(time.time() * 1000)}'
+        self.message_reference_id = ''
+        self.sender = FakeSender()
+        self.error = None
+        # 自测工具专用：跳过 bot.yaml 的主人判定
+        self.is_owner_override = owner
+        self.replies: list[dict] = []
+        self.images: list[bytes] = []
+        self.files: list[str] = []
+        self.callback_code = None
+        self.buttons: list = []
+
+    # ---- 处理器会调用的方法 ----
+
+    async def reply(self, content=None, buttons=None, **kwargs):
+        self.replies.append({'content': content or '', 'buttons': buttons, 'kwargs': kwargs})
+        if buttons:
+            self.buttons.append(buttons)
+        return {'id': f'{self.message_id}-r{len(self.replies)}'}
+
+    async def reply_image(self, image_data, content='', **kwargs):
+        data = image_data if isinstance(image_data, (bytes, bytearray)) else str(image_data).encode()
+        self.images.append(bytes(data))
+        self.replies.append({'content': content or '', 'image_bytes': len(data), 'kwargs': kwargs})
+        return {'id': f'{self.message_id}-i{len(self.images)}'}
+
+    async def reply_file(self, file_data, content='', file_name=None, **kwargs):
+        self.files.append(str(file_name or file_data))
+        self.replies.append({'content': content or '', 'file': str(file_data), 'kwargs': kwargs})
+        return {'id': f'{self.message_id}-f{len(self.files)}'}
+
+    async def reply_ark(self, *args, **kwargs):
+        return None
+
+    async def reply_card(self, *args, **kwargs):
+        return None
+
+    def set_callback_code(self, code: int = 0):
+        self.callback_code = code
+
+    def set_ack_timeout(self, seconds: float):
+        pass
+
+    async def send_to_group(self, *args, **kwargs):
+        return False, {}, {}
+
+    async def send_to_user(self, *args, **kwargs):
+        return False, {}, {}
+
+
+# ---------------------------------------------------------------------------
+# 分发
+# ---------------------------------------------------------------------------
+
+
+def _collect_handlers():
+    """从框架的待注册表里取出本插件注册的处理器。"""
+    from core.plugin import decorators
+
+    entries = list(decorators._pending_handlers)
+    picked = []
+    for entry in entries:
+        func = entry['func']
+        module = getattr(func, '__module__', '')
+        if 'bcards100' in module:
+            picked.append(entry)
+    return picked
+
+
+async def dispatch(event: FakeEvent) -> dict:
+    """按框架的匹配规则找一个处理器执行，返回执行信息。"""
+    handlers = _collect_handlers()
+    candidates = []
+    for entry in handlers:
+        event_types = entry.get('event_types')
+        if event.is_interaction:
+            if not event_types or 'INTERACTION_CREATE' not in event_types:
+                continue
+        elif event_types and 'INTERACTION_CREATE' in event_types and len(event_types) == 1:
+            continue
+        match = entry['compiled'].search(event.content or '')
+        if match is None:
+            continue
+        candidates.append((entry, match))
+    candidates.sort(key=lambda item: -item[0]['priority'])
+    if not candidates:
+        return {'ok': False, 'reason': '没有匹配的处理器', 'handlers': [e['name'] for e in handlers]}
+    entry, match = candidates[0]
+    started = time.time()
+    try:
+        result = entry['func'](event, match)
+        if asyncio.iscoroutine(result):
+            await result
+        return {'ok': True, 'handler': entry['name'], 'ms': int((time.time() - started) * 1000)}
+    except Exception as error:
+        traceback.print_exc()
+        return {'ok': False, 'handler': entry['name'], 'error': str(error)}
+
+
+# ---------------------------------------------------------------------------
+# 输出与断言
+# ---------------------------------------------------------------------------
+
+
+def out_dir() -> str:
+    path = os.path.join(PLUGIN_DIR, 'data', 'dev_out')
+    os.makedirs(path, exist_ok=True)
+    return path
+
+
+def save_images(event: FakeEvent, label: str) -> list[str]:
+    """把本次回复里的图片按顺序存盘，返回路径列表。"""
+    stamp = time.strftime('%H%M%S')
+    paths = []
+    for index, payload in enumerate(event.images, 1):
+        path = os.path.join(out_dir(), f'{label}_{stamp}_{index}.png')
+        with open(path, 'wb') as fp:
+            fp.write(payload)
+        paths.append(path)
+    return paths
+
+
+def describe(event: FakeEvent) -> str:
+    """把假 event 收到的回复整理成一行人话。"""
+    images = ', '.join(f'{len(payload) / 1024:.1f}KB' for payload in event.images) or '无'
+    buttons = sum(len(row) for keys in event.buttons for row in keys) if event.buttons else 0
+    text = next((item['content'] for item in event.replies if item.get('content')), '')
+    text = re.sub(r'\s+', ' ', text)[:80]
+    return f'图片 {len(event.images)} 张（{images}）｜按钮 {buttons} 个｜文字：{text}'
+
+
+async def run_one(command: str, uid: str, *, interaction: bool = False) -> dict:
+    """跑一条指令（或按钮数据），返回结果字典。"""
+    event_type = 'INTERACTION_CREATE' if interaction else 'GROUP_AT_MESSAGE_CREATE'
+    event = FakeEvent(command, uid=uid, event_type=event_type)
+    result = await dispatch(event)
+    label = re.sub(r'[^0-9A-Za-z\u4e00-\u9fff]+', '_', command).strip('_')[:24] or 'cmd'
+    paths = save_images(event, label)
+    big = [payload for payload in event.images if len(payload) > MIN_IMAGE_BYTES]
+    report = {
+        'command': command,
+        'uid': uid,
+        'interaction': interaction,
+        'ok': bool(result.get('ok')),
+        'handler': result.get('handler'),
+        'error': result.get('error'),
+        'reason': result.get('reason'),
+        'ms': result.get('ms'),
+        'images': len(event.images),
+        'big_images': len(big),
+        'files': len(event.files),
+        'paths': paths,
+        'describe': describe(event),
+        'passed': bool(event.images) and bool(big),
+    }
+    if interaction and event.callback_code is None:
+        report['passed'] = False
+        report['reason'] = '按钮回调没有 set_callback_code'
+    return report
+
+
+async def main_async(args) -> int:
+    # 导入插件（等于框架的 load 过程：配置默认值、注册 handler 与 Web 页面）
+    import plugins.bcards100.main  # noqa: F401
+
+    if args.data_dir:
+        from plugins.bcards100 import runtime
+
+        runtime.set_data_dir(args.data_dir)
+        # 重新加载，让 store / 渲染缓存指向新目录
+        import importlib
+
+        import plugins.bcards100.game.api as api_module
+        import plugins.bcards100.game.store as store_module
+
+        api_module.forget_modules()
+        importlib.reload(store_module)
+
+    targets: list[tuple[str, bool]] = []
+    for command in args.cmd or []:
+        targets.append((command, False))
+    for data in args.btn or []:
+        targets.append((data, True))
+    if args.all or not targets:
+        targets = [(command, False) for command in DEFAULT_COMMANDS]
+
+    print(f'插件目录：{PLUGIN_DIR}')
+    print(f'图片输出：{out_dir()}')
+    print(f'用户：{args.uid}　目标：{len(targets)} 条\n')
+
+    failures = 0
+    for command, interaction in targets:
+        report = await run_one(command, args.uid, interaction=interaction)
+        status = '✅ 通过' if report['passed'] else '❌ 未通过'
+        if not report['passed']:
+            failures += 1
+        print(f'[{status}] {command}  →  {report["handler"] or report.get("reason") or "?"}'
+              f'（{report.get("ms")} ms）')
+        print(f'          {report["describe"]}')
+        if report.get('error'):
+            print(f'          错误：{report["error"]}')
+        for path in report['paths']:
+            print(f'          → {path}')
+        if report['images'] and not report['big_images']:
+            print(f'          ⚠️ 图片都没超过 {MIN_IMAGE_BYTES // 1024}KB，可能是降级空图')
+        print()
+
+    print(f'合计：{len(targets)} 条，失败 {failures} 条')
+    return 0 if failures == 0 else 1
+
+
+def main(argv=None) -> int:
+    parser = argparse.ArgumentParser(
+        description='1000亿分之一：无 QQ 环境自测（假 event 跑指令，图片写到 data/dev_out/）')
+    parser.add_argument('--cmd', action='append', metavar='指令',
+                        help='要执行的指令，可重复，例如 --cmd "/抽卡"')
+    parser.add_argument('--btn', action='append', metavar='按钮数据',
+                        help='模拟按钮回调，例如 --btn "bc:draw"')
+    parser.add_argument('--uid', default='dev-user', help='存档用户 ID（默认 dev-user）')
+    parser.add_argument('--all', action='store_true', help='跑一遍常用指令（默认行为）')
+    parser.add_argument('--data-dir', default=None,
+                        help='覆盖数据目录（默认插件 data/，传临时目录可避免污染真实存档）')
+    args = parser.parse_args(argv)
+    return asyncio.run(main_async(args))
+
+
+if __name__ == '__main__':
+    raise SystemExit(main())

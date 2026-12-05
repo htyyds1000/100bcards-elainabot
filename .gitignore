@@ -1,0 +1,9 @@
+__pycache__/
+*.pyc
+.venv/
+node_modules/
+bcards100/data/
+bcards100/tools/__pycache__/
+dev_out/
+*.db
+.pytest_cache/
