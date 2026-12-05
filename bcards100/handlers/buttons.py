@@ -22,7 +22,7 @@ from __future__ import annotations
 from . import texts
 
 #: 卡包列表每页几个
-PACK_PER_PAGE = 8
+PACK_PER_PAGE = 6   # 每页 6 个卡包（2 列 × 3 行），加上导航/操作仍是 5 行以内
 #: 图鉴每页几张
 BINDER_PER_PAGE = 8
 
@@ -215,3 +215,46 @@ def gift_menu() -> list[list[dict]]:
         [_input('🎁 输入礼物码', '/礼物 '), _callback('💌 我的分享卡', 'share')],
         [_callback('📖 帮助', 'help', 0)],
     ]
+
+
+# ---------------------------------------------------------------------------
+# QQ 客户端键盘上限：最多 5 行 × 5 列（25 个按钮）。
+# 所有 *_menu() 在这里统一收口：超宽的行按 5 个折行，总行数超过 5 行时
+# 保留末尾那行（导航/返回），中间多余的行裁掉，保证永远不会被客户端截断或拒发。
+# ---------------------------------------------------------------------------
+
+MAX_ROWS = 5
+MAX_COLS = 5
+
+
+def fit_keyboard(rows: list[list[dict]]) -> list[list[dict]]:
+    """把任意键盘收敛到 ≤5 行 × ≤5 列。"""
+    packed: list[list[dict]] = []
+    for row in rows or []:
+        if not row:
+            continue
+        for i in range(0, len(row), MAX_COLS):
+            packed.append(list(row[i:i + MAX_COLS]))
+    if len(packed) > MAX_ROWS:
+        # 末尾一行通常是导航（抽卡/帮助/返回），优先保留
+        packed = packed[:MAX_ROWS - 1] + [packed[-1]]
+    return packed
+
+
+def _install_fit():
+    """给所有 `*_menu` 工厂套上 `fit_keyboard`（幂等，模块只执行一次）。"""
+    g = globals()
+    for name, fn in list(g.items()):
+        if not name.endswith('_menu') or not callable(fn) or getattr(fn, '__fitted__', False):
+            continue
+
+        def wrapper(*args, __fn=fn, **kwargs):
+            return fit_keyboard(__fn(*args, **kwargs))
+
+        wrapper.__name__ = name
+        wrapper.__doc__ = fn.__doc__
+        wrapper.__fitted__ = True
+        g[name] = wrapper
+
+
+_install_fit()
