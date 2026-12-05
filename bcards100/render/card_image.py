@@ -250,11 +250,14 @@ def _radar(img, box, attributes, k: float):
         if attr['tier']:
             colors, ink, _ = CHIP[attr['tier']]
             bx = sx + score_w + gap_b
-            _rounded(img, (bx, ny + name_h - num_size * 0.05, bx + badge_w,
-                           ny + name_h + num_size * 0.95), int(num_size * 0.28),
-                     gradient=colors, angle=120)
-            _text(img, (bx + num_size * 0.21, ny + name_h + num_size * 0.04),
-                  RARITY_KEYS[attr['tier']], int(num_size * 0.7), ink)
+            badge_h = num_size * 0.86
+            badge_top = ny + name_h + num_size * 0.28
+            _rounded(img, (bx, badge_top, bx + badge_w, badge_top + badge_h),
+                     int(num_size * 0.24), gradient=colors, angle=120)
+            badge_ink = _ink(RARITY_KEYS[attr['tier']], int(num_size * 0.7), ink)
+            img.alpha_composite(badge_ink,
+                                (int(bx + (badge_w - badge_ink.width) / 2),
+                                 int(badge_top + (badge_h - badge_ink.height) / 2)))
 
 
 def render(person: dict, scene_pixels: bytes, width: int = DEFAULT_W,
@@ -289,7 +292,7 @@ def render(person: dict, scene_pixels: bytes, width: int = DEFAULT_W,
     # 右：稀有度名次（N 用「超越 x%」，R 以上用原版「前 N 分之一」）
     serial = f"NO. {card_serial(person)}"
     serial_size = int(_clamp(2.8 * cqi, 6.5 * k, 9 * k))
-    meta_y = py1 - 2.8 * cqi
+    meta_y = py1 - 4.6 * cqi   # 原版 .portrait-meta 底部 2.8cqi，这里上移一点更透气
     dw.shadow_text(img, (px0 + 3.6 * cqi, meta_y), serial, serial_size, '#ffffff',
                    anchor='la', blur=3 * k, offset=(0, 1 * k), tracking=0.12 * serial_size)
     rank_text = card_rank_label(person)
@@ -527,14 +530,18 @@ def _paint_tags(img, rows, size, cqi):
         x = item['x']
         y = item['y']
         tag_tier = item['tier']
-        _rounded(img, (x, y, x + item['total'], y + size * 1.75), int(4 * cqi / 3.4),
+        chip_h = size * 1.75
+        _rounded(img, (x, y, x + item['total'], y + chip_h), int(4 * cqi / 3.4),
                  fill=(255, 255, 255, 140))
-        _rounded(img, (x, y, x + item['lw'], y + size * 1.75), int(4 * cqi / 3.4),
+        _rounded(img, (x, y, x + item['lw'], y + chip_h), int(4 * cqi / 3.4),
                  gradient=CHIP[tag_tier][0], angle=110)
-        _text(img, (x + letter_size * 0.38, y + size * 0.34), item['letter'], letter_size,
-              CHIP[tag_tier][1])
-        _text(img, (x + item['lw'] + size * 0.55, y + size * 0.34), item['label'],
-              int(size), INK)
+        # 字母块与名字都按「墨迹高度居中」，不再用固定偏移
+        letter_layer = _ink(item['letter'], letter_size, CHIP[tag_tier][1])
+        img.alpha_composite(letter_layer, (int(x + (item['lw'] - letter_layer.width) / 2),
+                                           int(y + (chip_h - letter_layer.height) / 2)))
+        label_layer = _ink(item['label'], int(size), INK)
+        img.alpha_composite(label_layer, (int(x + item['lw'] + size * 0.5),
+                                         int(y + (chip_h - label_layer.height) / 2)))
 
 
 def card_serial(person: dict) -> str:
