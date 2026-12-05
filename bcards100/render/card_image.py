@@ -290,55 +290,83 @@ def render(person: dict, scene_pixels: bytes, width: int = DEFAULT_W,
     img.alpha_composite(inner.filter(ImageFilter.GaussianBlur(3 * k)))
     _outline_rings(img, (rx0, ry0, rx1, ry1), record_radius, k)
 
-    # ---- 内容 ----
+    # ---- 内容（排版：统一的间距尺度 + 共享基线 + 自适应字号）----
     cx0 = rx0 + 4 * cqi
     cw = (rx1 - 4 * cqi) - cx0
-    cy = ry0 + 3 * cqi
+    cx1 = cx0 + cw
+    cy = ry0 + 3.2 * cqi
 
+    # 字号（原版 clamp 档位，按设计基准 340px 等比放大）
     name_size = int(_clamp(8.6 * cqi, 18 * k, 28 * k))
     grade_size = int(_clamp(6.4 * cqi, 14 * k, 21 * k))
     small_size = int(_clamp(3.3 * cqi, 8 * k, 10 * k))
     body_size = int(_clamp(4.15 * cqi, 9.5 * k, 13 * k))
-    origin_size = int(_clamp(3.95 * cqi, 9.5 * k, 12 * k))
-    wish_size = int(_clamp(4.2 * cqi, 10 * k, 12.5 * k))
+    origin_size = int(_clamp(3.95 * cqi, 9.5 * k, 11.5 * k))
+    wish_size = int(_clamp(4.2 * cqi, 10 * k, 12 * k))
     tag_size = int(_clamp(4.0 * cqi, 9.5 * k, 12 * k))
 
-    # 名字行：徽标 / 名字 / 分数
+    # 间距尺度（cqi）：XS 0.8 / S 1.2 / M 2.0 / L 3.0
+    gap_xs, gap_s, gap_m, gap_l = 0.8 * cqi, 1.2 * cqi, 2.0 * cqi, 3.0 * cqi
+
+    def baseline(size: int) -> float:
+        """文字视觉中线对应的基线偏移（用于让不同字号对齐到同一中线）。"""
+        fonts = font(size, 'bold')
+        ascent, descent = fonts.cjk.getmetrics()
+        return (ascent + descent) / 2 - descent
+
+    # ---------- 名字行：稀有度徽标 / 名字 / 分数（统一用墨迹图层居中，绝不重叠）----------
     grade = RARITY_KEYS[tier]
-    chip_w, chip_h = _chip(img, (cx0, cy), grade, tier, grade_size)
     score_text = str(person['score'])
-    score_w = measure(font(name_size, 'bold'), score_text)
-    _text(img, (cx0 + cw - score_w, cy - name_size * 0.12), score_text, name_size, INK)
-    # 分数下的虚线下划线
-    dash_y = cy + name_size * 0.92
-    x = cx0 + cw - score_w
-    while x < cx0 + cw:
-        ImageDraw.Draw(img).line([(x, dash_y), (x + 0.4 * name_size, dash_y)],
-                                 fill=(34, 27, 37, 80), width=max(1, int(2 * k)))
-        x += 0.8 * name_size
-    name_x = cx0 + chip_w + 2.4 * cqi
-    name_max = cw - chip_w - 2.4 * cqi - score_w - 2.4 * cqi
-    name_fonts = font(name_size, 'bold')
     name = person['name']
-    if measure(name_fonts, name) > name_max:
-        ratio = name_max / measure(name_fonts, name)
-        layer = _ink(name, name_size, INK)
-        layer = layer.resize((max(1, int(layer.width * ratio)), layer.height), Image.LANCZOS)
-        img.alpha_composite(layer, (int(name_x), int(cy + name_size * 0.1)))
-    else:
-        _text(img, (name_x, cy), name, name_size, INK)
-    cy += max(chip_h, name_size * 1.2) + 1.6 * cqi
 
-    # 出生与年代（两行）
-    origin = person.get('nation', '') + (f" · {person['era']}" if person.get('era') else '')
-    role = f" · {person['role']}" if person.get('role') else ''
-    _text(img, (cx0, cy), f"{_birth_label(person)}出生 · {origin}", origin_size, MUTED)
-    cy += origin_size * 1.5
-    _text(img, (cx0, cy), f"{_calendar(person['year'])} · {'女' if person.get('female') else '男'}{role}",
-          origin_size, MUTED)
-    cy += origin_size * 1.5 + 1.8 * cqi
+    name_layer = _ink(name, name_size, INK)
+    score_layer = _ink(score_text, name_size, INK)
+    chip_h = int(grade_size * 1.15) + 2 * int(0.22 * grade_size)
+    row_h = max(chip_h, name_layer.height, score_layer.height)
+    row_top = cy
 
-    # 三段寿命
+    chip_y = row_top + (row_h - chip_h) / 2
+    chip_w, _ = _chip(img, (cx0, chip_y), grade, tier, grade_size)
+
+    name_x = cx0 + chip_w + 2.2 * cqi
+    name_max = cx1 - score_layer.width - 2.4 * cqi - name_x
+    if name_layer.width > name_max > 0:
+        name_layer = name_layer.resize((max(1, int(name_max)), name_layer.height), Image.LANCZOS)
+    img.alpha_composite(name_layer, (int(name_x), int(row_top + (row_h - name_layer.height) / 2)))
+
+    score_x = int(cx1 - score_layer.width)
+    img.alpha_composite(score_layer, (score_x, int(row_top + (row_h - score_layer.height) / 2)))
+
+    # 分数下方的点线（只覆盖分数宽度）
+    dash_y = row_top + (row_h - score_layer.height) / 2 + score_layer.height + 0.25 * cqi
+    dash = max(2.0, 0.3 * name_size)
+    x = score_x
+    while x < cx1:
+        ImageDraw.Draw(img).line([(x, dash_y), (min(x + dash, cx1), dash_y)],
+                                 fill=(34, 27, 37, 90), width=max(1, int(1.5 * k)))
+        x += dash * 2.2
+
+    cy = row_top + row_h + gap_m + 0.2 * cqi
+
+    # ---------- 出生与年代：两行，行距收紧，用同一个分隔符 ----------
+    nation = person.get('nation') or ''
+    role = person.get('role') or ''
+    line1 = f"{_birth_label(person)}出生"
+    if nation:
+        line1 += f" · {nation}"
+    if person.get('era'):
+        line1 += f" · {person['era']}"
+    line2 = f"{_calendar(person['year'])} · {'女' if person.get('female') else '男'}"
+    if role:
+        line2 += f" · {role}"
+    origin_lh = origin_size * 1.42
+    _text(img, (cx0, cy), line1, origin_size, MUTED,
+          tracking=0.01 * origin_size)
+    _text(img, (cx0, cy + origin_lh), line2, origin_size, MUTED,
+          tracking=0.01 * origin_size)
+    cy += origin_lh * 2 + gap_s
+
+    # ---------- 三段寿命 ----------
     life_known = person.get('life') is not None
     life_tier = _lifespan_tier(person.get('life'))
     cols = ['抽到时', '还能活', '一生寿命']
@@ -349,66 +377,85 @@ def render(person: dict, scene_pixels: bytes, width: int = DEFAULT_W,
     ]
     col_w = cw / 3
     line = ImageDraw.Draw(img)
-    line.line([(cx0, cy), (cx0 + cw, cy)], fill=(34, 27, 37, 38), width=max(1, int(k)))
-    ty = cy + 1.4 * cqi
+    hairline = (34, 27, 37, 42)
+    line.line([(cx0, cy), (cx1, cy)], fill=hairline, width=max(1, int(k)))
+    ty = cy + 1.5 * cqi
     for i, (label, (num, unit)) in enumerate(zip(cols, values)):
         lx = cx0 + col_w * i
         _text(img, (lx, ty), label, small_size, MUTED, tracking=0.14 * small_size)
-        vy = ty + small_size * 2.0
-        _text(img, (lx, vy), num, body_size, INK)
+        vy = ty + small_size * 2.05
+        num_w = measure(font(int(body_size * 0.96), 'bold'), num)
+        unit_fonts = font(int(body_size * 0.8), 'bold')
+        unit_w = measure(unit_fonts, unit) if unit else 0
+        bx = lx  # 三列统一左对齐，和表头对齐
+        _text(img, (bx, vy), num, int(body_size * 0.96), INK)
         if unit:
-            _text(img, (lx + measure(font(body_size, 'bold'), num), vy), unit,
+            _text(img, (bx + num_w + 0.12 * body_size, vy + body_size * 0.16), unit,
                   int(body_size * 0.78), INK)
         if i == 2 and life_tier:
-            badge_w = measure(font(int(small_size * .9), 'bold'), RARITY_KEYS[life_tier])
-            bx = lx + measure(font(small_size, 'bold'), label, 0.14 * small_size) + small_size * 0.6
-            _rounded(img, (bx, ty - small_size * .12, bx + badge_w + small_size * .7,
-                           ty + small_size * 1.0), int(small_size * .3),
-                     gradient=CHIP[life_tier][0], angle=120)
-            _text(img, (bx + small_size * .35, ty), RARITY_KEYS[life_tier],
-                  int(small_size * .9), CHIP[life_tier][1])
-    cy = ty + small_size * 2.0 + body_size * 1.5 + 1.4 * cqi
-    line.line([(cx0, cy), (cx0 + cw, cy)], fill=(34, 27, 37, 38), width=max(1, int(k)))
-    cy += 2.6 * cqi
+            label_w = measure(font(small_size, 'bold'), label, 0.14 * small_size)
+            badge_w = measure(font(int(small_size * 0.92), 'bold'), RARITY_KEYS[life_tier])
+            pad = small_size * 0.34
+            bx2 = lx + label_w + small_size * 0.55
+            box = (bx2, ty - small_size * 0.16, bx2 + badge_w + pad * 2,
+                   ty + small_size * 1.0)
+            _rounded(img, box, int(small_size * 0.3), gradient=CHIP[life_tier][0], angle=120)
+            _text(img, (bx2 + pad, ty - small_size * 0.06), RARITY_KEYS[life_tier],
+                  int(small_size * 0.92), CHIP[life_tier][1])
+    cy = ty + small_size * 2.05 + body_size * 1.32
+    line.line([(cx0, cy), (cx1, cy)], fill=hairline, width=max(1, int(k)))
+    cy += gap_s
 
-    # 寿命进度条
+    # ---------- 寿命进度条 ----------
     if life_known and person.get('life'):
         bar_h = max(2, int(3 * k))
-        line.rounded_rectangle([cx0, cy, cx0 + cw, cy + bar_h], radius=bar_h // 2,
-                               fill=(34, 27, 37, 31))
-        ratio = min(1.0, person['age'] / person['life'])
+        cy += 0.4 * cqi
+        line.rounded_rectangle([cx0, cy, cx1, cy + bar_h], radius=bar_h // 2,
+                               fill=(34, 27, 37, 34))
+        ratio = min(1.0, max(0.0, person['age'] / person['life']))
         if ratio > 0:
-            line.rounded_rectangle([cx0, cy, cx0 + cw * ratio, cy + bar_h], radius=bar_h // 2,
-                                   fill=dw.hex_rgb(CHIP[tier][2]) + (255,))
-        cy += bar_h + 2.6 * cqi
+            line.rounded_rectangle([cx0, cy, cx0 + cw * ratio, cy + bar_h],
+                                   radius=bar_h // 2, fill=dw.hex_rgb(CHIP[tier][2]) + (255,))
+        cy += bar_h + gap_s
 
-    # 此刻的愿望
+    # ---------- 此刻的愿望 ----------
     if person.get('wish'):
-        bar = max(2, int(2 * k))
-        line.rectangle([cx0, cy, cx0 + bar, cy + wish_size * 1.5], fill=(150, 103, 44, 136))
-        wx = cx0 + 2.6 * cqi
-        _text(img, (wx, cy), '此时的愿望', wish_size, (60, 49, 64, 255), tracking=0)
-        label_w = measure(font(wish_size, 'bold'), '此时的愿望')
-        text_x = wx + label_w + wish_size * 0.2
-        # 愿望可能很长：按可用宽度折行，避免溢出卡面右侧
-        lines = _wrap(f"「{person['wish']}」", wish_size, (cx0 + cw) - text_x)
-        for i, line in enumerate(lines[:3]):
-            _text(img, (text_x if i == 0 else wx, cy + i * wish_size * 1.55), line,
-                  wish_size, '#3c3140')
-        cy += wish_size * 1.55 * len(lines[:3]) + 1.0 * cqi
+        cy += 0.6 * cqi
+        bar_w = max(2, int(2 * k))
+        text_x = cx0 + 2.6 * cqi
+        lines = _wrap(f"「{person['wish']}」", wish_size, cx1 - text_x)
+        shown = lines[:3]
+        if len(lines) > 3:
+            shown[-1] = shown[-1][:-1] + '…'
+        lh = wish_size * 1.52
+        bar_h2 = min(len(shown) * lh, wish_size * 1.6 + lh * 0)
+        line.rectangle([cx0, cy - 0.2 * cqi, cx0 + bar_w, cy + max(lh, bar_h2) - 0.1 * cqi],
+                       fill=(150, 103, 44, 150))
+        # 标签用青铜色，与正文区分
+        _text(img, (text_x, cy), '此时愿望', wish_size, dw.hex_rgb(BRONZE), tracking=0)
+        label_w = measure(font(wish_size, 'bold'), '此时愿望')
+        first_x = text_x + label_w + wish_size * 0.34
+        first_lines = _wrap(f"「{person['wish']}」", wish_size, cx1 - first_x)
+        if len(first_lines) >= 1 and len(lines) <= 3:
+            shown = first_lines[:3]
+        for i, chunk in enumerate(shown):
+            _text(img, (first_x if i == 0 else text_x, cy + i * lh), chunk, wish_size,
+                  (60, 49, 64, 255))
+        cy += lh * len(shown) + gap_s
 
-    # 六维雷达
+    # ---------- 六维雷达 ----------
+    cy += 0.8 * cqi
     radar_h = cw * 160 / 240
-    _radar(img, (cx0, cy, cx0 + cw, cy + radar_h), person['attributes'], k)
-    cy += radar_h + 1.2 * cqi
+    _radar(img, (cx0, cy, cx1, cy + radar_h), person['attributes'], k)
+    cy += radar_h + gap_m
 
-    # 天赋（全部显示：按可用宽度换行，行数放不下时逐级缩小字号）
+    # ---------- 天赋（全部显示；放不下时逐级缩字号）----------
     _text(img, (cx0, cy), '天赋', small_size, MUTED, tracking=0.2 * small_size)
     collect_index = person.get('collectIndex')
     if show_collect_index and collect_index:
-        _text(img, (cx0 + cw, cy), f'#{int(collect_index):04d}', max(1, int(small_size * 1.05)),
+        _text(img, (cx1, cy), f'#{int(collect_index):04d}', max(1, int(small_size * 1.05)),
               MUTED, anchor='ra', tracking=0.06 * small_size)
-    cy += small_size * 2.2
+    cy += small_size * 2.1
     tags = person.get('tags') or []
     if not tags:
         _text(img, (cx0, cy), '无', int(body_size * 0.95), MUTED)
@@ -425,8 +472,9 @@ def render(person: dict, scene_pixels: bytes, width: int = DEFAULT_W,
         for item in rows:
             item['y'] = cy + item['row'] * size * 2.1
         _paint_tags(img, rows, size, cqi)
-
     return img.convert('RGB')
+
+
 
 
 def _tag_widths(tags, size: int):
@@ -494,6 +542,7 @@ def card_rank_label(person: dict) -> str:
 def card_uid(person: dict) -> str:
     """存档/分享用的 uid，等于原版 personKey。"""
     return f"{int(person['id'])}:{int(person['age'])}"
+
 
 
 def _wrap(text: str, size: int, max_width: float) -> list[str]:
