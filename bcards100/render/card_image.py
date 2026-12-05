@@ -51,7 +51,9 @@ CHIP = [
 
 INK = '#221b25'
 MUTED = (34, 27, 37, 166)
-BRONZE = '#96672c'
+BRONZE = '#96672c'          # 原版 --bronze
+WISH_INK = '#3c3140'      # 原版 .wish 正文色
+TRACK = (34, 27, 37, 31)  # 原版 .life-line 轨道 #221b251f
 PAPER = ['#fbf6ea', '#f1e7d3']
 PAPER_UR = ['#ffe3ef', '#fff3d9']
 RING_DARK = '#1c161f'
@@ -124,6 +126,18 @@ def _text(img, xy, text, size, fill, anchor='la', weight='bold', tracking=0.0,
           valign='baseline'):
     draw_text(ImageDraw.Draw(img), xy, text, font(size, weight), fill, anchor, tracking,
               valign=valign)
+
+
+def _run_width(parts) -> float:
+    return sum(measure(font(size, 'bold'), text) + gap for text, size, gap in parts)
+
+
+def _draw_run(img, cx: float, y: float, parts):
+    """若干 (文本, 字号, 与下一段间距) 居中排在同一基线上。"""
+    x = cx - _run_width(parts) / 2
+    for text, size, gap in parts:
+        _text(img, (x, y), text, size, INK)
+        x += measure(font(size, 'bold'), text) + gap
 
 
 def _format_age(months: int) -> tuple[str, str]:
@@ -212,29 +226,35 @@ def _radar(img, box, attributes, k: float):
         draw.ellipse([px - r, py - r, px + r, py + r], fill=fill, outline='#fffdf6',
                      width=max(1, round(k * 0.6)))
 
-    # 标签：名字 + 分数 + 稀有度徽标
-    label_size = int(_clamp(7.2 * k, None, None))
+    # 标签：属性名在上、分数（稀有度色）在下，整体居中（原版 .radar-label 纵向排列）
+    label_size = max(1, int(_clamp(3.7 * 3.4 * k, 8.5 * k, 11 * k)))  # 1cqi = 3.4k
+    num_size = int(label_size * 1.28)        # 原版 .radar-label b{font-size:1.28em}
     for i, attr in enumerate(axes):
         lx = x0 + (x1 - x0) * RADAR_LABELS[i][0] / 100
         ly = y0 + (y1 - y0) * RADAR_LABELS[i][1] / 100
         name = attr['name']
         score_text = str(attr['score'])
-        name_w = measure(font(label_size, 'bold'), name, 0.05 * label_size)
-        score_w = measure(font(label_size, 'bold'), score_text)
-        badge_w = measure(font(int(label_size * .78), 'bold'), RARITY_KEYS[attr['tier']]) \
-            if attr['tier'] else 0
-        total = name_w + score_w + badge_w + (label_size * 0.9 if attr['tier'] else 0)
-        tx = lx - total / 2
-        ty = ly - label_size * 0.6
-        _text(img, (tx, ty), name, label_size, MUTED, tracking=0.05 * label_size)
-        _text(img, (tx + name_w + label_size * 0.3, ty), score_text, label_size, INK)
+        rd = CHIP[attr['tier']][2]
+        name_h = label_size * 1.15
+        total_h = name_h + num_size * 1.15
+        ny = ly - total_h / 2
+        _text(img, (lx, ny), name, label_size, MUTED, anchor='ma', tracking=0.08 * label_size)
+        badge_w = 0
+        if attr['tier']:
+            badge_w = measure(font(int(num_size * 0.7), 'bold'), RARITY_KEYS[attr['tier']]) \
+                + num_size * 0.42
+        score_w = measure(font(num_size, 'bold'), score_text)
+        gap_b = num_size * 0.22 if attr['tier'] else 0
+        sx = lx - (score_w + gap_b + badge_w) / 2
+        _text(img, (sx, ny + name_h), score_text, num_size, rd)
         if attr['tier']:
             colors, ink, _ = CHIP[attr['tier']]
-            bx = tx + name_w + label_size * 0.3 + score_w + label_size * 0.25
-            _rounded(img, (bx, ty - label_size * .1, bx + badge_w + label_size * .5,
-                           ty + label_size * .95), int(label_size * .3), gradient=colors, angle=120)
-            _text(img, (bx + label_size * .25, ty - label_size * .02), RARITY_KEYS[attr['tier']],
-                  int(label_size * .78), ink)
+            bx = sx + score_w + gap_b
+            _rounded(img, (bx, ny + name_h - num_size * 0.05, bx + badge_w,
+                           ny + name_h + num_size * 0.95), int(num_size * 0.28),
+                     gradient=colors, angle=120)
+            _text(img, (bx + num_size * 0.21, ny + name_h + num_size * 0.04),
+                  RARITY_KEYS[attr['tier']], int(num_size * 0.7), ink)
 
 
 def render(person: dict, scene_pixels: bytes, width: int = DEFAULT_W,
@@ -360,9 +380,9 @@ def render(person: dict, scene_pixels: bytes, width: int = DEFAULT_W,
     if role:
         line2 += f" · {role}"
     origin_lh = origin_size * 1.42
-    _text(img, (cx0, cy), line1, origin_size, MUTED,
-          tracking=0.01 * origin_size)
-    _text(img, (cx0, cy + origin_lh), line2, origin_size, MUTED,
+    cxc = cx0 + cw / 2
+    _text(img, (cxc, cy), line1, origin_size, MUTED, anchor='ma', tracking=0.01 * origin_size)
+    _text(img, (cxc, cy + origin_lh), line2, origin_size, MUTED, anchor='ma',
           tracking=0.01 * origin_size)
     cy += origin_lh * 2 + gap_s
 
@@ -380,67 +400,62 @@ def render(person: dict, scene_pixels: bytes, width: int = DEFAULT_W,
     hairline = (34, 27, 37, 42)
     line.line([(cx0, cy), (cx1, cy)], fill=hairline, width=max(1, int(k)))
     ty = cy + 1.5 * cqi
+    num_size = int(body_size * 1.2)      # 原版 .life dd strong{font-size:1.2em}
+    unit_size = int(body_size * 0.9)
     for i, (label, (num, unit)) in enumerate(zip(cols, values)):
-        lx = cx0 + col_w * i
-        _text(img, (lx, ty), label, small_size, MUTED, tracking=0.14 * small_size)
-        vy = ty + small_size * 2.05
-        num_w = measure(font(int(body_size * 0.96), 'bold'), num)
-        unit_fonts = font(int(body_size * 0.8), 'bold')
-        unit_w = measure(unit_fonts, unit) if unit else 0
-        bx = lx  # 三列统一左对齐，和表头对齐
-        _text(img, (bx, vy), num, int(body_size * 0.96), INK)
+        cell = cx0 + col_w * i + col_w / 2
+        _text(img, (cell, ty), label, small_size, MUTED, anchor='ma',
+              tracking=0.14 * small_size)
+        parts = [(num, num_size, 0.1 * body_size)]
         if unit:
-            _text(img, (bx + num_w + 0.12 * body_size, vy + body_size * 0.16), unit,
-                  int(body_size * 0.78), INK)
+            parts.append((unit, unit_size, 0))
+        _draw_run(img, cell, ty + small_size * 2.05, parts)
         if i == 2 and life_tier:
             label_w = measure(font(small_size, 'bold'), label, 0.14 * small_size)
             badge_w = measure(font(int(small_size * 0.92), 'bold'), RARITY_KEYS[life_tier])
             pad = small_size * 0.34
-            bx2 = lx + label_w + small_size * 0.55
+            bx2 = cell + label_w / 2 + small_size * 0.5
             box = (bx2, ty - small_size * 0.16, bx2 + badge_w + pad * 2,
                    ty + small_size * 1.0)
             _rounded(img, box, int(small_size * 0.3), gradient=CHIP[life_tier][0], angle=120)
             _text(img, (bx2 + pad, ty - small_size * 0.06), RARITY_KEYS[life_tier],
                   int(small_size * 0.92), CHIP[life_tier][1])
-    cy = ty + small_size * 2.05 + body_size * 1.32
+    cy = ty + small_size * 2.05 + num_size * 1.3
     line.line([(cx0, cy), (cx1, cy)], fill=hairline, width=max(1, int(k)))
     cy += gap_s
 
-    # ---------- 寿命进度条 ----------
+    # ---------- 寿命进度条：原版 .life-line（轨道 + 90deg 渐变 + 右端白点）----------
     if life_known and person.get('life'):
         bar_h = max(2, int(3 * k))
         cy += 0.4 * cqi
-        line.rounded_rectangle([cx0, cy, cx1, cy + bar_h], radius=bar_h // 2,
-                               fill=(34, 27, 37, 34))
+        line.rounded_rectangle([cx0, cy, cx1, cy + bar_h], radius=bar_h // 2, fill=TRACK)
         ratio = min(1.0, max(0.0, person['age'] / person['life']))
         if ratio > 0:
-            line.rounded_rectangle([cx0, cy, cx0 + cw * ratio, cy + bar_h],
-                                   radius=bar_h // 2, fill=dw.hex_rgb(CHIP[tier][2]) + (255,))
+            fill_w = max(bar_h, cw * ratio)
+            rd = CHIP[tier][2]
+            grad = dw.linear_gradient((int(fill_w), bar_h), [(0.0, '#221b25'), (1.0, rd)],
+                                      start=(0, 0), end=(fill_w, 0))
+            img.paste(grad, (int(cx0), int(cy)), dw.rounded_mask((int(fill_w), bar_h), bar_h // 2))
+            knob = max(2, int(3.5 * k))
+            kx = int(cx0 + fill_w)
+            line.ellipse([kx - knob, cy + bar_h / 2 - knob, kx + knob, cy + bar_h / 2 + knob],
+                         fill='#ffffff', outline=rd, width=max(1, int(2 * k)))
         cy += bar_h + gap_s
 
-    # ---------- 此刻的愿望 ----------
+    # ---------- 此刻的愿望（原版 .wish 配色：标签青铜色 + 正文 #3c3140，整体居中）----------
     if person.get('wish'):
-        cy += 0.6 * cqi
-        bar_w = max(2, int(2 * k))
-        text_x = cx0 + 2.6 * cqi
-        lines = _wrap(f"「{person['wish']}」", wish_size, cx1 - text_x)
+        cy += 1.0 * cqi
+        label_size = int(wish_size * 0.8)
+        _text(img, (cx0 + cw / 2, cy), '此时的愿望', label_size, dw.hex_rgb(BRONZE),
+              anchor='ma', tracking=0.16 * label_size)
+        cy += label_size * 1.9
+        lines = _wrap(f"「{person['wish']}」", wish_size, cw * 0.96)
         shown = lines[:3]
         if len(lines) > 3:
             shown[-1] = shown[-1][:-1] + '…'
         lh = wish_size * 1.52
-        bar_h2 = min(len(shown) * lh, wish_size * 1.6 + lh * 0)
-        line.rectangle([cx0, cy - 0.2 * cqi, cx0 + bar_w, cy + max(lh, bar_h2) - 0.1 * cqi],
-                       fill=(150, 103, 44, 150))
-        # 标签用青铜色，与正文区分
-        _text(img, (text_x, cy), '此时愿望', wish_size, dw.hex_rgb(BRONZE), tracking=0)
-        label_w = measure(font(wish_size, 'bold'), '此时愿望')
-        first_x = text_x + label_w + wish_size * 0.34
-        first_lines = _wrap(f"「{person['wish']}」", wish_size, cx1 - first_x)
-        if len(first_lines) >= 1 and len(lines) <= 3:
-            shown = first_lines[:3]
         for i, chunk in enumerate(shown):
-            _text(img, (first_x if i == 0 else text_x, cy + i * lh), chunk, wish_size,
-                  (60, 49, 64, 255))
+            _text(img, (cx0 + cw / 2, cy + i * lh), chunk, wish_size, WISH_INK, anchor='ma')
         cy += lh * len(shown) + gap_s
 
     # ---------- 六维雷达 ----------
