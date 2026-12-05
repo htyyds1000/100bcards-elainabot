@@ -36,8 +36,18 @@ __plugin_meta__ = {
 ctx = plugin_context.ctx
 
 # ---- 显式导入处理器（框架只执行入口文件，子模块必须在这里导入）----
-from . import handlers  # noqa: E402,F401  （包内 __init__ 统一注册所有 handler）
-from .handlers import web  # noqa: E402  （Web 预览页的注册/注销）
+try:
+    from . import handlers  # noqa: E402,F401  （包内 __init__ 统一注册所有 handler）
+    from .handlers import web  # noqa: E402  （Web 预览页的注册/注销）
+except ImportError as error:  # 目录名非法时的清晰提示
+    raise RuntimeError(
+        '插件目录名必须是合法的 Python 标识符（只能是 ASCII 字母/数字/下划线，且不能以数字开头）。'
+        f'当前导入失败：{error}。'
+        '如果你是从 GitHub 下载的 zip，请只把内层的 bcards100 目录复制到 ElainaBot 的 plugins/ 下，'
+        '最终路径必须是 plugins/bcards100/main.py；'
+        '例如：cp -r 100bcards-elainabot-main/bcards100 <ElainaBot>/plugins/  '
+        '或 cd <ElainaBot>/plugins && mv 100bcards-elainabot-main bcards100'
+    ) from error
 from .game import api as game_api  # noqa: E402
 from .game import store as save_store  # noqa: E402
 from .render import service as render_service  # noqa: E402
