@@ -356,3 +356,37 @@ def settings_lines(config: dict, module_ready: dict, save_stats: dict,
 def help_lines() -> list[str]:
     """帮助正文（图片与纯文本共用）。"""
     return [HELP_CHANNEL_TIP, ''] + HELP_LINES
+
+
+def _dw(text: str) -> int:
+    """显示宽度：CJK 算 2 列。"""
+    return sum(2 if ord(ch) > 0x2E80 else 1 for ch in str(text))
+
+
+def _pad(text: str, width: int) -> str:
+    text = str(text)
+    return text + ' ' * max(0, width - _dw(text))
+
+
+def card_table(cards, collect=None) -> str:
+    """把一批卡排成等宽文本表（配合 Markdown 代码块发送，手机端等宽不会错行）。"""
+    collect = collect or []
+    circles = '①②③④⑤⑥⑦⑧⑨⑩'
+    rows = []
+    name_w = max([_dw(c.get('name') or '') for c in cards] + [4])
+    role_w = max([_dw(c.get('role') or '') for c in cards] + [4])
+    for i, person in enumerate(cards):
+        mark = circles[i] if i < len(circles) else f'{i + 1}.'
+        tier = rarity_label(person.get('tier'))
+        idx = collect[i] if i < len(collect) and collect[i] else person.get('collectIndex')
+        tail = f'#{int(idx):04d}' if idx else ''
+        rows.append(' '.join([
+            f'{mark:<2}',
+            _pad(tier, 3),
+            f'{int(person.get("score") or 0):>3}',
+            _pad(person.get('name') or '？', name_w),
+            _pad(person.get('role') or '', role_w),
+            f'{person.get("nation") or ""}·{person.get("era") or ""}',
+            tail,
+        ]).rstrip())
+    return '\n'.join(rows)

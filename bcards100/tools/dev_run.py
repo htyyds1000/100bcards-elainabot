@@ -44,7 +44,20 @@ IMAGE_REQUIRED = ('/帮助', '/抽卡', '/市场', '/图鉴', '/卡包', '/奖�
 
 
 class FakeSender:
-    """``event.sender`` 的最小替身（本插件的 handler 没用到它的网络方法）。"""
+    """``event.sender`` 的最小替身。
+
+    提供 ``upload_media_image``，这样自测会走真实的 Markdown 发送路径
+    （图片内联 + 代码块 + 键盘同一条消息）；想测回退路径时用 ``--no-md``。
+    """
+
+    def __init__(self, allow_markdown: bool = True):
+        self.allow_markdown = allow_markdown
+
+    async def upload_media_image(self, image, file_name='card.png', **kwargs):
+        if not self.allow_markdown:
+            return None
+        return {'url': 'qqbot-media://image/v1/fake-' + str(len(image)),
+                'image_id': 'fake', 'ttl': 7776000}
 
     async def upload_media_image(self, *args, **kwargs):
         return None
@@ -81,7 +94,7 @@ class FakeEvent:
         self.chat_type = 'group' if group else 'direct'
         self.message_id = f'dev-{int(time.time() * 1000)}'
         self.message_reference_id = ''
-        self.sender = FakeSender()
+        self.sender = FakeSender(allow_markdown=not getattr(self, '_no_md', False))
         self.error = None
         # 自测工具专用：跳过 bot.yaml 的主人判定
         self.is_owner_override = owner

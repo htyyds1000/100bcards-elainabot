@@ -76,14 +76,60 @@ async def _notice(title: str, lines, *, footer: str | None = None, tier: int = 0
         return None
 
 
+async def _upload_markdown_image(event, image: bytes, width: int = 760) -> str | None:
+    """把 PNG 上传为 Markdown 素材，返回 ``qqbot-media://…`` 引用（失败返回 None）。"""
+    sender = getattr(event, 'sender', None)
+    upload = getattr(sender, 'upload_media_image', None)
+    if upload is None:
+        return None
+    try:
+        material = await upload(image, file_name='card.png')
+    except Exception:
+        runtime.log.warning('Markdown 素材上传失败，回退富媒体图片')
+        return None
+    if not material:
+        return None
+    url = material.get('url') if isinstance(material, dict) else None
+    return url or None
+
+
 async def _send(event, *, image: bytes | None = None, caption: str = '',
-                body: str = '', buttons_rows=None) -> None:
-    """先发图片（带摘要），再发说明 + 按钮。"""
+                body: str = '', buttons_rows=None, code: str = '') -> None:
+    """把卡面图 + 文本 + 键盘**一次性**发出去。
+
+    优先走 Markdown（``msg_type=2``）：图片用 ``![](qqbot-media://…)`` 内联，
+    这样图片和按钮键盘在同一条消息里；素材上传不可用时回退成
+    「富媒体图片 + 文本按钮」两条消息。
+    """
+    text = (body or caption or '')[:TEXT_LIMIT]
+    url = await _upload_markdown_image(event, image) if image else None
+    if url:
+        size = ''
+        try:
+            from PIL import Image  # 只为拿宽高，失败就省略尺寸
+            import io as _io
+            with Image.open(_io.BytesIO(image)) as im:
+                size = f' #{im.width}px #{im.height}px'
+        except Exception:
+            size = ''
+        parts = [f'![卡面{size}]({url})']
+        if text:
+            parts.append(text)
+        if code:
+            parts.append('```\n' + code.strip('\n') + '\n```')
+        markdown = '\n\n'.join(parts)
+        try:
+            await event.reply(markdown, msg_type=2, buttons=buttons_rows)
+            return
+        except Exception:
+            runtime.log.warning('Markdown 发送失败，回退富媒体图片')
     if image:
         await event.reply_image(image, (caption or '')[:200])
-    text = (body or caption or '')[:TEXT_LIMIT]
-    if text or buttons_rows:
-        await event.reply(text or ' ', buttons=buttons_rows)
+    fallback = text
+    if code:
+        fallback = (fallback + '\n```\n' + code.strip('\n') + '\n```').strip()
+    if fallback or buttons_rows:
+        await event.reply(fallback[:TEXT_LIMIT] or ' ', buttons=buttons_rows)
 
 
 def _card_summary(person: dict, collect_index=None) -> str:
@@ -167,9 +213,10 @@ async def act_draw(event, pack_key=None, count=None):
         lines.append(texts.DRAW_LEVEL_UP.format(lv=level_up.get('lv') or 1))
     if int(level_up.get('chests') or 0) > 0:
         lines.append(texts.DRAW_CHEST.format(count=int(level_up['chests'])))
-    body = '\n'.join([texts.DRAW_TITLE] + lines + ['', texts.DRAW_HINT])
+    body = '\n'.join([texts.DRAW_TITLE, texts.DRAW_HINT])
     await _send(event, image=image, caption=_card_summary(best, best_index),
-                body=body, buttons_rows=buttons.draw_menu())
+                body=body, buttons_rows=buttons.draw_menu(),
+                code=texts.card_table(cards, collect))
 
 
 async def act_packs(event, page: int = 0):
