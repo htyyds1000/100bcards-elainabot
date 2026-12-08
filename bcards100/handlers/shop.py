@@ -41,7 +41,11 @@ def _uid(event) -> str:
 
 
 async def act_shop(event, page: int = 0, *, notice: str | None = None):
-    """商店页：余额 + 当前页卡包（点按钮买 1 个）。"""
+    """商店页：当前页卡包（点按钮买 1 个）。
+
+    这里**不查余额**（查询是框架经济系统插件的 ``/余额``），只给一句指路提示；
+    买完之后的余额回显属于操作结果，见 :func:`act_buy`。
+    """
     cmd = _cmd()
     result = await api.shop_catalog(_uid(event), int(page or 0),
                                     buttons.PACK_PER_PAGE, appid=_appid(event))
@@ -61,8 +65,8 @@ async def act_shop(event, page: int = 0, *, notice: str | None = None):
         'tier': int(item.get('tier') or 0),
         'artLabel': texts.shelf_label(item.get('shelf')),
     } for item in window]
-    footer = (texts.SHOP_BALANCE.format(balance=result.get('balance') or 0)
-              if result.get('available') else texts.NO_ECONOMY_SHORT)
+    footer = (texts.SHOP_BALANCE_HINT if result.get('available')
+              else texts.NO_ECONOMY_SHORT)
     page_text = texts.SHOP_PAGE.format(page=int(result.get('page') or 0) + 1,
                                        pages=max(1, int(result.get('pages') or 1)),
                                        total=int(result.get('total') or len(window)))

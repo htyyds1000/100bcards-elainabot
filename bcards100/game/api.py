@@ -1357,29 +1357,21 @@ def economy_ready() -> bool:
         return False
 
 
-async def _async_wallet(user_id, appid='') -> tuple[int | None, bool]:
-    """异步版余额查询（框架模块是协程接口）。"""
-    economy = _economy()
-    if economy is None or not economy_ready():
-        return None, False
-    try:
-        return int(await economy.get_balance(_appid_of(appid), user_id)), True
-    except Exception as error:
-        runtime.log.warning(f'查询金币余额失败: {error}')
-        return None, False
-
-
 async def shop_catalog(user_id, page: int = 0, per_page: int = 6, appid: str = '') -> dict:
-    """商店清单（含余额、分页与"能不能买"）。
+    """商店清单（分页 + "能不能买"）。
 
-    返回 ``{'ok','available','balance','items','window','page','pages','total'}``；
-    每项是 ``{'key','name','shelf','tier','price','owned','cards','free_daily',
-    'available'}``。``available=False``（没有经济模块）时清单照样有价格，
-    但商店不可下单 —— 前端据此把按钮置灰。
+    返回 ``{'ok','available','items','window','page','pages','total'}``；每项是
+    ``{'key','name','shelf','tier','price','owned','cards','free_daily','available'}``。
+    ``available=False``（没有经济模块）时清单照样有价格，但商店不可下单 ——
+    前端据此把按钮置灰。
+
+    注意：这里**不查余额**（金币查询是框架「经济系统」插件的事，本插件只在
+    花钱/收钱的调用点用 ``get_balance`` 做校验或回显操作结果）。``appid`` 参数
+    只为与其它门面函数保持一致的签名，商店页用不到。
     """
     shop = module('shop')
     empty = {'items': [], 'window': [], 'page': 0, 'pages': 1, 'total': 0,
-             'balance': None, 'available': economy_ready()}
+             'available': economy_ready()}
     if shop is None:
         return _pending(**empty)
     try:
@@ -1388,9 +1380,8 @@ async def shop_catalog(user_id, page: int = 0, per_page: int = 6, appid: str = '
     except Exception as error:
         runtime.log.exception('读取商店清单失败')
         return _failed(error, **empty)
-    balance, can_buy = await _async_wallet(user_id, appid)
     result = {'ok': True, 'reason': None, 'detail': None, 'degraded': False,
-              'available': can_buy, 'balance': balance}
+              'available': economy_ready()}
     result.update(page_data)
     return result
 
@@ -1433,12 +1424,6 @@ def shop_price(pack_key) -> int:
         return int(shop.price_of(pack_key))
     except Exception:
         return 0
-
-
-async def wallet_balance(user_id, appid: str = '') -> int:
-    """余额（handler 直接展示用）；经济模块不可用时 ``-1``。"""
-    balance, can_buy = await _async_wallet(user_id, appid)
-    return balance if balance is not None else (-1 if not can_buy else 0)
 
 
 # ---------------------------------------------------------------------------

@@ -71,8 +71,8 @@ MARKET_CLAIM_FAILED = '😵 这次没领到，稍后再试一次吧。'
 # ---- 商店（金币买卡包；市场那套免费领取照旧保留） ----
 SHOP_TITLE = '🛒 卡包商店'
 SHOP_HINT = '点按钮直接买 1 个；想买多个发 /买 <卡包> <数量>。'
-SHOP_BALANCE = '💰 余额：{balance} 金币'
-SHOP_BALANCE_UNKNOWN = '💰 余额：—（经济模块未加载）'
+#: 金币查询是框架「经济系统」插件的事，这里只给一句指路提示
+SHOP_BALANCE_HINT = '💰 点 /余额 查金币（需经济模块）'
 SHOP_ITEM = '{index}. {name}（{cards} 张/包）· {price} 金币 · 已有 {owned}'
 SHOP_FREE_NOTE = '市场每天还能免费领基础包，商店只是"想多囤几包"的付费渠道。'
 SHOP_EMPTY = '😴 商店暂时没有上架的卡包，等维护好再来看看。'
@@ -562,7 +562,11 @@ def remain_text(seconds) -> str:
 
 
 def shop_lines(result: dict) -> list[str]:
-    """``/商店`` 的文字内容（余额 + 当前页的卡包 + 提示）。"""
+    """``/商店`` 的文字内容（当前页的卡包 + 提示）。
+
+    金币余额不在这里展示（那是框架「经济系统」插件的 ``/余额`` 的活），
+    只给一句指路提示；买完/出价后的余额回显属于操作结果，仍然保留。
+    """
     if not result.get('available', True):
         lines = [NO_ECONOMY, SHOP_USAGE]
         window = result.get('window') or []
@@ -575,7 +579,7 @@ def shop_lines(result: dict) -> list[str]:
                 owned=item.get('owned') or 0,
             ))
         return lines
-    lines = [SHOP_BALANCE.format(balance=result.get('balance') or 0)]
+    lines = [SHOP_BALANCE_HINT]
     window = result.get('window') or []
     if not window:
         lines.append(SHOP_EMPTY)

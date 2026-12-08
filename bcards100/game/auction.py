@@ -480,6 +480,17 @@ async def bid(save_of_bidder: dict | None, bidder, auction_id, amount, *, now=No
     if value < floor:
         result['reason'] = 'low'
         return result
+    # 冻结前先看一眼余额（get_balance）——不够就当场拒绝，别去扣一次钱
+    try:
+        balance = await economy.get_balance(appid, user)
+    except economy.EconomyUnavailable:
+        return _no_economy(**result)
+    except Exception:  # 查不到余额不影响出价：下面 deduct 才是权威判定
+        balance = None
+    if balance is not None and balance < value:
+        result.update({'reason': 'insufficient', 'balance': balance,
+                       'need': value, 'amount': value})
+        return result
     try:
         paid = await economy.deduct(appid, user, value, 'auction_bid',
                                     detail=f'auction#{auction_id} {row["pack"]}')

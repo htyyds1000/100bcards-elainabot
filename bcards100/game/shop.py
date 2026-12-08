@@ -283,6 +283,9 @@ async def buy(save: dict, user, pack_key, count=1, *, appid: str = '') -> dict:
     * ``'not-for-sale'`` 这个卡包不定价（价格 0）
     * ``'insufficient'`` 金币不够（``balance`` / ``need`` / ``cost`` 都会带回来）
 
+    余额校验用 ``get_balance``（买之前），真正的扣款用 ``deduct_coins``；
+    返回里的 ``balance`` 是操作后的余额，属于操作反馈。
+
     金币一律走 :mod:`game.economy`；本函数只改传进来的 ``save``，
     调用方负责把它落盘。
     """
@@ -316,6 +319,17 @@ async def buy(save: dict, user, pack_key, count=1, *, appid: str = '') -> dict:
     cost = price * quantity
     result['cost'] = cost
     uid = str(user or '').strip() or 'unknown'
+    # 买之前先看一眼余额（get_balance）——不够就当场说清楚，不用去扣一次钱
+    try:
+        balance = await economy.get_balance(appid, uid)
+    except economy.EconomyUnavailable:
+        result['reason'] = 'no_economy'
+        return result
+    except Exception:  # 余额查不到不影响下单：下面 deduct 才是权威判定
+        balance = None
+    if balance is not None and balance < cost:
+        result.update({'reason': 'insufficient', 'balance': balance, 'need': cost})
+        return result
     try:
         paid = await economy.deduct(appid, uid, cost, 'shop_buy', detail=f'{key}×{quantity}')
     except economy.EconomyUnavailable:
