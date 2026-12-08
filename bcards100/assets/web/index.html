@@ -1,0 +1,32 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>1000亿分之一 · 网页端</title>
+<style>
+  body{margin:0;background:#0f0f17;color:#ecebf5;font:16px/1.6 system-ui,-apple-system,"PingFang SC",sans-serif;
+       display:flex;align-items:center;justify-content:center;min-height:100vh}
+  .box{max-width:520px;padding:28px 26px;border-radius:16px;background:#191926;border:1px solid #2b2b3d}
+  h1{margin:0 0 10px;font-size:20px}
+  p{margin:8px 0;color:#a9a7bd;font-size:14px}
+  code{background:#221f38;padding:2px 6px;border-radius:6px;color:#c9b6ff}
+  .ok{color:#7ee0a8}
+  .tip{margin-top:16px;padding:12px;border-radius:10px;background:#141422;border:1px dashed #33334d;font-size:13px}
+</style>
+</head>
+<body>
+  <div class="box">
+    <h1>1000亿分之一 · 网页端（演示页）</h1>
+    <p class="ok">✓ 你已登录，桥接脚本正常加载。</p>
+    <p>这里是**占位页面**。把原版 <code>original/index.html</code> 复制到
+       <code>plugins/bcards100/assets/web/index.html</code> 覆盖本文件，
+       刷新即可在原版游戏里玩，登录与存档同步会自动生效。</p>
+    <p>现在可以在机器人里发 <code>/抽卡</code>，然后在网页之外查看；网页与原版接通后两端共用一个存档。</p>
+    <div class="tip">
+      排查提示：如果这一页你都看不到（全白），说明 <code>/bcards/</code> 路由没被访问到，
+      请检查反向代理是否转发了 <code>/bcards/</code> 与 <code>/api/ext/bcards100/</code>。
+    </div>
+  </div>
+</body>
+</html>
