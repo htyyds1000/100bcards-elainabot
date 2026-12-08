@@ -1,4 +1,4 @@
-"""Web 预览页与预览接口（审卡面用，不用进 QQ 就能出图）。
+"""Web 预览页、预览接口，以及网页端登录 + 存档托管（P1/P2/P3）。
 
 * 页面：``register_page(key='bcards100')`` → ``assets/panel.html``
 * 接口：``GET /api/ext/bcards100/preview``
@@ -6,7 +6,17 @@
     - ``?id=...&format=json`` → ``application/json``（完整字段 + base64 图）
     - ``?count=10&seed=42`` → 随机 10 张，返回 JSON 列表
 * 接口：``GET /api/ext/bcards100/status`` → 模块就绪状态 / 缓存 / 配置
+* 网页端登录（会话式，不是绑定）：
+    - ``POST /api/ext/bcards100/login/new``      → ``{code, expires_in}``
+    - ``POST /api/ext/bcards100/login/poll``     → ``{token}`` / ``202`` 待确认 / ``410`` 作废
+    - ``GET  /api/ext/bcards100/login/whoami``   → ``{openid(掩码), cards}``，未登录 401
+* 存档托管（服务端 sqlite 是唯一权威来源）：
+    - ``GET  /api/ext/bcards100/state``          → ``{save, revision}``
+    - ``POST /api/ext/bcards100/state``          → 200 / **409**（附最新 ``save, revision``）
+* 网页本体：``GET /bcards/``（返回用户自己放的原版 index.html，并在 ``</head>`` 前注入
+  ``bridge.js``）、``GET /bcards/bridge.js``。
 
+token 只走 ``httpOnly`` cookie（``bcards_token``），不进 URL、不打日志。
 ``key`` 必须全局唯一，``main.on_unload`` 会调用 :func:`unregister` 注销页面与路由。
 """
 
@@ -14,6 +24,9 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import json
+import os
+import sys
 import time
 
 from aiohttp import web
@@ -21,7 +34,7 @@ from aiohttp import web
 from core.plugin.web_pages import register_page, register_route, unregister_page, unregister_route
 
 from .. import runtime
-from ..game import api, data as game_data
+from ..game import api, auth, data as game_data, store, webstate
 from ..render import service
 from . import texts
 
@@ -29,12 +42,29 @@ PAGE_KEY = 'bcards100'
 PREVIEW_PATH = '/api/ext/bcards100/preview'
 STATUS_PATH = '/api/ext/bcards100/status'
 
+# ---- 网页端登录 / 存档托管 -------------------------------------------------
+LOGIN_NEW_PATH = '/api/ext/bcards100/login/new'
+LOGIN_POLL_PATH = '/api/ext/bcards100/login/poll'
+WHOAMI_PATH = '/api/ext/bcards100/login/whoami'
+STATE_PATH = '/api/ext/bcards100/state'
+#: 原版网页（用户自己放）与桥接脚本
+SITE_PATH = '/bcards/'
+BRIDGE_PATH = '/bcards/bridge.js'
+BRIDGE_TAG = '<script src="/bcards/bridge.js"></script>'
+#: 登录态 cookie 的有效期：30 天（服务端另按 SESSION_IDLE_SECONDS 回收）
+COOKIE_MAX_AGE = 30 * 24 * 3600
+#: 写接口限频：每个 openid 在 WRITE_WINDOW 秒内最多 WRITE_LIMIT 次
+WRITE_LIMIT = 20
+WRITE_WINDOW = 60.0
+#: 原版存档键（与原版 ``STORE`` 完全一致，bridge 也用它）
+SAVE_KEY = 'human-archive-pixel-2'
+
 #: 预览页允许的宽度（与前端下拉框一致）
 WIDTHS = (640, 760, 900, 1080)
 
 
 def register() -> None:
-    """注册 Web 面板页面（导入期调用，必须早于任何请求）。"""
+    """注册 Web 面板页面与 ``/bcards/`` 站点路由（导入期调用，必须早于任何请求）。"""
     register_page(
         key=PAGE_KEY,
         label='1000亿分之一',
@@ -43,6 +73,7 @@ def register() -> None:
         html_file=runtime.resource_path('assets/panel.html'),
         icon='image',
     )
+    _register_site_routes()
 
 
 def unregister() -> None:
@@ -50,6 +81,17 @@ def unregister() -> None:
     unregister_page(PAGE_KEY)
     unregister_route('GET', PREVIEW_PATH)
     unregister_route('GET', STATUS_PATH)
+    for method, path in (
+        ('POST', LOGIN_NEW_PATH),
+        ('POST', LOGIN_POLL_PATH),
+        ('GET', WHOAMI_PATH),
+        ('GET', STATE_PATH),
+        ('POST', STATE_PATH),
+    ):
+        unregister_route(method, path)
+    # /bcards/ 与 /bcards/bridge.js 挂在 aiohttp 应用路由上（框架只收 /api/ext/**），
+    # aiohttp 不支持安全地"摘掉"已注册路由，所以保留：插件重新加载后会复用它们，
+    # 插件卸载后由 :func:`_dispatch_current` 回 503。
 
 
 def _png_base64(png: bytes) -> str:
@@ -181,3 +223,443 @@ async def api_status(request: web.Request):
     except Exception:
         payload['config'] = {}
     return web.json_response(payload)
+
+
+# ---------------------------------------------------------------------------
+# 网页端登录：登录码 → QQ 里 /登录 <码> → 网页换 token
+# ---------------------------------------------------------------------------
+
+
+def _error(message: str, status: int) -> web.Response:
+    """统一的 JSON 错误响应（浏览器永远拿到结构化错误，不是裸栈）。"""
+    return web.json_response({'ok': False, 'error': message}, status=status)
+
+
+async def _read_json(request: web.Request):
+    """读 JSON 请求体：合法对象 → dict，空 body → ``{}``，坏 JSON → ``None``。"""
+    try:
+        raw = await request.text()
+    except Exception:
+        return None
+    if not raw.strip():
+        return {}
+    try:
+        data = json.loads(raw)
+    except Exception:
+        return None
+    return data if isinstance(data, dict) else None
+
+
+def _set_token_cookie(response: web.Response, token: str) -> web.Response:
+    """把 token 写进 ``httpOnly`` cookie（不进 URL、不进日志、不进 localStorage）。"""
+    response.set_cookie(
+        auth.TOKEN_COOKIE, token,
+        max_age=COOKIE_MAX_AGE, path='/', httponly=True, samesite='Lax',
+    )
+    return response
+
+
+def _clear_token_cookie(response: web.Response) -> web.Response:
+    """清掉失效的 cookie，避免浏览器一直带着死 token。"""
+    try:
+        response.del_cookie(auth.TOKEN_COOKIE, path='/')
+    except Exception:
+        pass
+    return response
+
+
+async def _current_user(request: web.Request):
+    """从 cookie 解出 openid；未登录返回 ``(None, 401 响应)``。"""
+    token = (request.cookies.get(auth.TOKEN_COOKIE) or '').strip()
+    openid = None
+    if token:
+        try:
+            openid = await asyncio.to_thread(auth.resolve, token)
+        except Exception:
+            runtime.log.exception('登录态校验失败')
+            return None, _error('登录态校验失败，请稍后再试', 500)
+    if not openid:
+        return None, _clear_token_cookie(
+            _error('未登录：请先在网页上获取登录码，并在 QQ 里发给机器人确认', 401))
+    return openid, None
+
+
+@register_route('POST', LOGIN_NEW_PATH, auth=False)
+async def api_login_new(request: web.Request):
+    """``POST /login/new``：签发一个 6 位登录码（5 分钟有效）。"""
+    try:
+        code, expires_in = await asyncio.to_thread(auth.new_code)
+    except Exception:
+        runtime.log.exception('登录码签发失败')
+        return _error('登录码签发失败，请稍后再试', 500)
+    return web.json_response({'ok': True, 'code': code, 'expires_in': expires_in})
+
+
+@register_route('POST', LOGIN_POLL_PATH, auth=False)
+async def api_login_poll(request: web.Request):
+    """``POST /login/poll``：码已确认 → 签发 token（``Set-Cookie``）；未确认 202；作废 410。"""
+    payload = await _read_json(request)
+    if payload is None:
+        return _error('请求体不是合法 JSON', 400)
+    code = str(payload.get('code') or '').strip()
+    if not code:
+        return _error('缺少 code', 400)
+    try:
+        token = await asyncio.to_thread(auth.claim, code)
+        if token is None:
+            phase = await asyncio.to_thread(auth.peek, code)
+            if phase == 'pending':
+                # QQ 侧还没发 /登录：网页继续每 2 秒轮询
+                return web.json_response({'ok': False, 'status': 'pending'}, status=202)
+            if phase == 'confirmed':
+                # 极端并发：另一个标签页刚好把码换走了，让它再轮询一次
+                return web.json_response(
+                    {'ok': False, 'status': 'pending', 'hint': '正在处理，请稍候'}, status=202)
+            return web.json_response(
+                {'ok': False, 'status': 'gone',
+                 'error': '登录码无效或已过期，请在网页上重新获取'}, status=410)
+    except Exception:
+        runtime.log.exception('登录码校验失败')
+        return _error('服务器开小差了，请稍后再试', 500)
+    response = web.json_response({'ok': True, 'token': token})
+    return _set_token_cookie(response, token)
+
+
+@register_route('GET', WHOAMI_PATH, auth=False)
+async def api_login_whoami(request: web.Request):
+    """``GET /login/whoami``：当前登录身份（掩码）+ 卡片数，用于网页显示"已登录为 xxx"。"""
+    openid, denied = await _current_user(request)
+    if denied is not None:
+        return denied
+    try:
+        payload = await asyncio.to_thread(_whoami_payload, openid)
+    except Exception:
+        runtime.log.exception('读取登录身份失败')
+        return _error('读取登录身份失败，请稍后再试', 500)
+    return web.json_response(payload)
+
+
+def _whoami_payload(openid: str) -> dict:
+    save = store.get_save(openid)
+    keys = save.get('keys') if isinstance(save, dict) else None
+    return {
+        'ok': True,
+        'openid': auth.mask_openid(openid),
+        'cards': len(keys) if isinstance(keys, list) else 0,
+        'revision': webstate.peek_revision(openid),
+    }
+
+
+# ---------------------------------------------------------------------------
+# 存档托管：GET 取存档（带 revision）/ POST 带 revision 写回
+# ---------------------------------------------------------------------------
+
+
+#: 写接口限频记录：{openid: [最近写入的时间戳]}
+_write_slots: dict[str, list[float]] = {}
+
+
+def _take_write_slot(openid: str) -> bool:
+    """限频：每个 openid 在 60 秒内最多 20 次写，超了返回 False（→ 429）。"""
+    now = time.monotonic()
+    hits = _write_slots.setdefault(openid, [])
+    cutoff = now - WRITE_WINDOW
+    while hits and hits[0] < cutoff:
+        hits.pop(0)
+    if len(hits) >= WRITE_LIMIT:
+        return False
+    hits.append(now)
+    if len(_write_slots) > 4096:  # 顺手做一次收缩，避免长期运行后字典长草
+        for key in [k for k, v in _write_slots.items() if not v]:
+            _write_slots.pop(key, None)
+    return True
+
+
+@register_route('GET', STATE_PATH, auth=False)
+async def api_state_get(request: web.Request):
+    """``GET /state``：取服务端存档 + revision（网页打开页面时第一步就调它）。"""
+    openid, denied = await _current_user(request)
+    if denied is not None:
+        return denied
+    try:
+        state = await asyncio.to_thread(webstate.get_state, openid)
+    except Exception:
+        runtime.log.exception('读取存档失败')
+        return _error('读取存档失败，请稍后再试', 500)
+    return web.json_response({
+        'ok': True,
+        'save': state['save'],
+        'revision': state['revision'],
+    })
+
+
+@register_route('POST', STATE_PATH, auth=False)
+async def api_state_post(request: web.Request):
+    """``POST /state``：带 revision 写回存档；revision 对不上 → 409 + 最新存档。"""
+    openid, denied = await _current_user(request)
+    if denied is not None:
+        return denied
+    if not _take_write_slot(openid):
+        response = _error('写得太频繁了，请稍后再试（每个账号 60 秒内最多 20 次）', 429)
+        response.headers['Retry-After'] = str(int(WRITE_WINDOW))
+        return response
+    payload = await _read_json(request)
+    if payload is None:
+        return _error('请求体不是合法 JSON', 400)
+    save = payload.get('save')
+    if isinstance(save, str):  # 允许直接传 JSON 文本（原版 storeSave 就是这么序列化的）
+        try:
+            save = json.loads(save)
+        except Exception:
+            return _error('save 不是合法的存档 JSON', 400)
+    if not isinstance(save, dict):
+        return _error('缺少 save 字段（应为存档对象）', 400)
+    try:
+        ok, _latest = await asyncio.to_thread(
+            webstate.put_state, openid, save, payload.get('revision', 0))
+    except ValueError as error:
+        return _error(str(error), 400)
+    except Exception:
+        runtime.log.exception('存档写回失败')
+        return _error('存档写回失败，请稍后再试', 500)
+    if not ok:
+        try:
+            state = await asyncio.to_thread(webstate.get_state, openid)
+        except Exception:
+            runtime.log.exception('读取最新存档失败')
+            return _error('存档已被其它端更新，但读取最新存档失败，请刷新页面', 500)
+        return web.json_response({
+            'ok': False,
+            'error': '存档已被其它端更新，已采用较新的一份',
+            'save': state['save'],
+            'revision': state['revision'],
+        }, status=409)
+    try:
+        revision = await asyncio.to_thread(webstate.peek_revision, openid)
+    except Exception:
+        revision = None
+    return web.json_response({'ok': True, 'revision': revision})
+
+
+# ---------------------------------------------------------------------------
+# 网页本体：/bcards/ 返回原版 index.html（注入 bridge.js）+ /bcards/bridge.js
+# ---------------------------------------------------------------------------
+
+
+def site_index_path() -> str:
+    """原版 index.html 的位置（**用户自己放**，插件不内置这个 7MB 文件）。"""
+    return runtime.resource_path('assets/web/index.html')
+
+
+def bridge_js_path() -> str:
+    """桥接脚本的位置（插件自带）。"""
+    return runtime.resource_path('assets/web/bridge.js')
+
+
+def _inject_bridge(html: str) -> str:
+    """在 ``</head>`` 之前插入 ``bridge.js``。
+
+    必须抢在原版游戏脚本之前执行（原版脚本在 body 里、解析即运行），
+    所以注入点选 ``</head>``；没有 head 时退到 ``</body>``，再没有就直接放最前面。
+    """
+    if '/bcards/bridge.js' in html:
+        return html  # 幂等：用户自己加过就不再重复注入
+    lower = html.lower()
+    for tag in ('</head>', '</body>'):
+        index = lower.find(tag)
+        if index >= 0:
+            return html[:index] + BRIDGE_TAG + html[index:]
+    return BRIDGE_TAG + html
+
+
+_MISSING_PAGE = """<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>1000亿分之一 · 网页还没放进来</title>
+<style>
+  html,body{margin:0;height:100%;background:#07070d;color:#e8e6f0;
+    font:16px/1.7 -apple-system,"PingFang SC","Microsoft YaHei",sans-serif}
+  .box{max-width:640px;margin:0 auto;padding:12vh 24px}
+  h1{font-size:22px;margin:0 0 18px}
+  code,pre{font-family:ui-monospace,Menlo,Consolas,monospace}
+  pre{background:#12121c;border:1px solid #26263a;border-radius:10px;padding:14px 16px;
+    overflow-x:auto;color:#9fe6c4}
+  p{color:#b9b7c9}
+  .tip{color:#8a88a0;font-size:14px}
+</style>
+</head>
+<body>
+<div class="box">
+  <h1>还没把原版网页放进来</h1>
+  <p>插件不内置原版那个 7MB 的 <code>index.html</code>（版权 + 体积），需要你放一份：</p>
+  <pre>cp 原版/index.html  plugins/bcards100/assets/web/index.html</pre>
+  <p>也就是这个路径：<br><code>plugins/bcards100/assets/web/index.html</code></p>
+  <p>放好之后刷新本页即可。服务端会在返回 HTML 时自动把
+     <code>bridge.js</code> 注入到 <code>&lt;/head&gt;</code> 之前，
+     磁盘上的原版文件一行都不用改，随时可以换成官方新版。</p>
+  <p class="tip">__DETAIL__</p>
+</div>
+</body>
+</html>
+"""
+
+
+def _missing_page(detail: str = '') -> str:
+    """没有原版 index.html 时的说明页。"""
+    return _MISSING_PAGE.replace('__DETAIL__', detail or '当前路径：' + site_index_path())
+
+
+_inject_cache: dict = {'key': None, 'html': None}
+
+
+def _site_html_text() -> str:
+    """读原版 index.html 并注入 bridge.js（按 mtime 缓存，7MB 文件不必每次重切）。"""
+    path = site_index_path()
+    try:
+        stat = os.stat(path)
+    except OSError:
+        return _missing_page()
+    key = (path, stat.st_mtime, stat.st_size)
+    if _inject_cache.get('key') == key:
+        return _inject_cache['html']
+    try:
+        with open(path, encoding='utf-8', errors='replace') as handle:
+            html = handle.read()
+    except OSError as error:
+        runtime.log.warning(f'读取原版 index.html 失败: {error}')
+        return _missing_page(f'读取失败：{error}')
+    injected = _inject_bridge(html)
+    _inject_cache.update(key=key, html=injected)
+    return injected
+
+
+def _read_text(path: str) -> str:
+    with open(path, encoding='utf-8', errors='replace') as handle:
+        return handle.read()
+
+
+async def _site_html(request: web.Request):
+    """``GET /bcards/``：原版 index.html + 注入的 ``bridge.js``。"""
+    try:
+        html = await asyncio.to_thread(_site_html_text)
+    except Exception:
+        runtime.log.exception('网页 index.html 处理失败')
+        return web.Response(
+            status=500, content_type='text/html', charset='utf-8',
+            text='<h1>网页加载失败</h1><p>详细原因见机器人日志。</p>')
+    return web.Response(
+        text=html, content_type='text/html', charset='utf-8',
+        headers={'Cache-Control': 'no-store'})
+
+
+async def _site_bridge(request: web.Request):
+    """``GET /bcards/bridge.js``：桥接脚本（纯原生 JS，无依赖）。"""
+    try:
+        script = await asyncio.to_thread(_read_text, bridge_js_path())
+    except OSError as error:
+        runtime.log.warning(f'读取 bridge.js 失败: {error}')
+        return web.Response(
+            status=404, content_type='application/javascript', charset='utf-8',
+            text='/* bridge.js 缺失：请检查 plugins/bcards100/assets/web/bridge.js */')
+    return web.Response(
+        text=script, content_type='application/javascript', charset='utf-8',
+        headers={'Cache-Control': 'no-cache'})
+
+
+def site_routes() -> list:
+    """``/bcards/**`` 站点路由表 ``[(method, path, handler)]``（web_demo / 测试直接挂载）。"""
+    return [('GET', SITE_PATH, _site_html), ('GET', BRIDGE_PATH, _site_bridge)]
+
+
+def _live_app():
+    """当前框架的 aiohttp 应用；框架外运行（单测/工具）返回 ``None``。"""
+    try:
+        from core.application import get_app
+    except Exception:
+        return None
+    holder = get_app()
+    return getattr(holder, 'web_app', None) if holder is not None else None
+
+
+def _missing_site_paths(app) -> list:
+    """应用路由表里还缺哪些站点路径（热重载时用来避免重复添加）。"""
+    wanted = [SITE_PATH, BRIDGE_PATH]
+    try:
+        for route in app.router.routes():
+            canonical = getattr(getattr(route, 'resource', None), 'canonical', '') or ''
+            if canonical in wanted:
+                wanted.remove(canonical)
+    except Exception:
+        return [SITE_PATH, BRIDGE_PATH]
+    return wanted
+
+
+def _dispatch_current(name: str):
+    """稳定的分发器：热重载后仍然调用"当前模块"里的处理函数。"""
+
+    async def handler(request: web.Request):
+        module = sys.modules.get(__name__)
+        target = getattr(module, name, None) if module is not None else None
+        if target is None:
+            return web.Response(
+                status=503, content_type='text/plain', charset='utf-8',
+                text='插件已卸载，网页暂不可用。')
+        return await target(request)
+
+    return handler
+
+
+def register_site_routes(app=None) -> bool:
+    """把 ``/bcards/`` 与 ``/bcards/bridge.js`` 挂到 aiohttp 应用上。
+
+    框架的 ``register_route`` 只收 ``/api/ext/**``，所以这两个"站点路径"走应用路由表；
+    插件在 ``Application.start()`` 第 4 步导入、HTTP 服务第 9 步才启动，
+    此时路由表还没 freeze，加得进去。运行时热重载（路由表已 freeze）失败只告警，
+    不影响其它接口——处理函数走 :func:`_dispatch_current`，插件重新加载后依旧指向新代码。
+    """
+    target = app if app is not None else _live_app()
+    if target is None:
+        return False
+    missing = _missing_site_paths(target)
+    if not missing:
+        return True  # 已经挂过（热重载 / 重复调用），不重复添加
+    handlers = {SITE_PATH: _dispatch_current('_site_html'),
+                BRIDGE_PATH: _dispatch_current('_site_bridge')}
+    try:
+        for path in missing:
+            target.router.add_get(path, handlers[path])
+    except Exception as error:
+        runtime.log.warning(f'/bcards/ 站点路由挂载失败（框架 Web 服务可能已启动完成）: {error}')
+        return False
+    runtime.log.info(f'网页站点路由已注册: {SITE_PATH}（原版 index.html + 注入 {BRIDGE_PATH}）')
+    return True
+
+
+def _register_site_routes() -> None:
+    """先按框架方式注册（若框架放宽了 /api/ext/** 限制），再挂到 aiohttp 应用路由。"""
+    for method, path, handler in site_routes():
+        try:
+            register_route(method, path, handler, auth=False)
+        except Exception:
+            pass  # 框架只允许 /api/ext/**，改由应用路由提供（下面这行）
+    register_site_routes()
+
+
+def api_routes() -> list:
+    """本插件 ``/api/ext/**`` 下的路由表 ``[(method, path, handler)]``。
+
+    真实部署里由框架按 ``register_route`` 的记录分发；``tools/web_demo.py`` 与
+    测试想把这套接口挂到自己的 aiohttp 应用上时用这张表（不必去翻框架内部注册表，
+    那里也不保存 handler）。
+    """
+    return [
+        ('GET', PREVIEW_PATH, api_preview),
+        ('GET', STATUS_PATH, api_status),
+        ('POST', LOGIN_NEW_PATH, api_login_new),
+        ('POST', LOGIN_POLL_PATH, api_login_poll),
+        ('GET', WHOAMI_PATH, api_login_whoami),
+        ('GET', STATE_PATH, api_state_get),
+        ('POST', STATE_PATH, api_state_post),
+    ]

@@ -8,10 +8,11 @@ from __future__ import annotations
 
 from . import buttons, texts  # noqa: F401  （文案与键盘，先导入便于其它模块使用）
 from . import commands  # noqa: F401  （指令，顺带定义共用动作函数）
+from . import login  # noqa: F401  （网页登录：/登录 <码>）
 from . import share  # noqa: F401  （礼物码 / 分享 / 导入导出等轻指令）
 from . import image  # noqa: F401  （图片 → 礼物码，等价的"从相册导入"）
 from . import interactions  # noqa: F401  （按钮回调统一入口）
-from . import web  # noqa: F401  （Web 预览页与 /api/ext 路由）
+from . import web  # noqa: F401  （Web 预览页、网页登录/存档托管、/api/ext 路由）
 from .web import register as register_web  # noqa: F401
 from .web import unregister as unregister_web  # noqa: F401
 
@@ -19,6 +20,7 @@ __all__ = [
     'buttons',
     'texts',
     'commands',
+    'login',
     'share',
     'image',
     'interactions',
