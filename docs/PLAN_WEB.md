@@ -45,8 +45,8 @@ QQ ：/绑定 A7K2Q9                                  → 写入 bindings(openid
 ```
 
 - token 存 `bindings(token, openid, created_at, last_seen)`，默认 30 天有效
-- 未登录的网页 = **纯本地模式**（只用 localStorage，照旧能玩，不上云）——保证"原版体验"不被登录门槛破坏
-- 可选 `login/anon`：不绑定也能云端存档（按 cookie 分配匿名 id），后续再绑定迁移
+- **必须登录才能玩**：未登录时网页显示登录浮层，原版脚本不启动（下载到本地存档都不会跑），登录成功后才加载游戏
+- 登录态失效（token 过期）→ 自动回到登录浮层，不会静默丢进度
 
 ## 四、接口（都在 `/api/ext/bcards100/` 下）
 
@@ -58,7 +58,6 @@ QQ ：/绑定 A7K2Q9                                  → 写入 bindings(openid
 | GET | `/state` | 取存档（原版格式）+ revision |
 | POST | `/state` | 提交存档（带 revision，冲突返回 409） |
 | GET | `/preview` | **已有**：按 `id/age/width` 出 PNG（机器人同款渲染） |
-| GET | `/card` | 按 `uid` 出卡面 PNG + record JSON（网页"看大图"用，走我们的渲染） |
 | POST | `/draw` | （可选）网页调用后端抽卡；默认不用，网页自己的原版逻辑抽 |
 
 所有写接口：`auth=True` + token 校验 + 简单限频（每用户 60s 内 ≤20 次写）。
@@ -86,9 +85,22 @@ QQ ：/绑定 A7K2Q9                                  → 写入 bindings(openid
 | P2 | 存档托管：`/state` GET/POST + revision 冲突处理 | 0.5 天 | 两端改存档互见；冲突返回 409 |
 | P3 | `bridge.js` + `/bcards/` 路由（HTML 注入） | 1 天 | 打开网页自动登录、抽卡后机器人 `/图鉴` 立刻可见 |
 | P4 | `/主页` 链接 + 已登录状态提示 + 限频 | 0.3 天 | 点链接直达已登录网页 |
-| P5（可选） | 网页"看大图"用我们的渲染（`/card`） | 0.3 天 | 同一张卡，网页与机器人图片一致 |
 
 **P1+P2 完成即可用**（网页抽卡 → 机器人看得到）；P3 是体验闭环。
+
+## 七点五、存档合并（绑定时必须要有的规则）
+
+用户可能"先在机器人抽了几十张"或"先在网页玩了一段"，绑定时两份进度要合成一份：
+
+| 字段 | 合并规则 |
+| --- | --- |
+| `keys`（卡列表） | **并集**，按时间先后去重（同 `id:age` 只留一条） |
+| `cardWishes` / `nameOverrides` / `pastLives` / `favorites` | 并集（冲突时以网页侧为准，因为网页是"原始出处"） |
+| `packs`（卡包数量） | 逐包**相加** |
+| `draws` / `chests` | **取较大值**（避免重复计数） |
+| `pity` / `pitySR` / `urPity` / `drama` | 取较大/较保守的一方（`boost` 取大，`queue` 并集） |
+| `level` | 取等级较高者，充能取较大值 |
+| `trophy` | `seen`/`n` 逐键取较大值，`kinds` 并集 |
 
 ## 八、风险
 
