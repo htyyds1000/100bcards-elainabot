@@ -22,6 +22,8 @@ token 只走 ``httpOnly`` cookie（``bcards_token``），不进 URL、不打日�
 
 from __future__ import annotations
 
+import hashlib
+
 import asyncio
 import base64
 import json
@@ -549,9 +551,15 @@ async def _site_html(request: web.Request):
         return web.Response(
             status=500, content_type='text/html', charset='utf-8',
             text='<h1>网页加载失败</h1><p>详细原因见机器人日志。</p>')
-    return web.Response(
-        text=html, content_type='text/html', charset='utf-8',
-        headers={'Cache-Control': 'no-store'})
+    # 原版页面 7.3MB：加 ETag + 允许浏览器缓存，避免每次打开都重新下载 7MB；
+    # 首屏体积另由 nginx 的 gzip 压到 ~1.4MB（部署文档里有配置片段）。
+    body = html.encode('utf-8')
+    etag = hashlib.md5(body).hexdigest()
+    cache_headers = {'ETag': etag, 'Cache-Control': 'private, max-age=300'}
+    if request.headers.get('If-None-Match') == etag:
+        return web.Response(status=304, headers=cache_headers)
+    return web.Response(body=body, content_type='text/html', charset='utf-8',
+                        headers=cache_headers)
 
 
 async def _site_bridge(request: web.Request):
