@@ -68,7 +68,18 @@
 </style>
 </head>
 <body>
-  <h1>1000亿分之一 · 卡面预览</h1>
+  <h1 style="display:flex;align-items:center;gap:12px;flex-wrap:wrap">
+    1000亿分之一 · 卡面预览
+    <a id="goto-web" href="/bcards/" target="_blank" rel="noopener"
+       style="font-size:13px;font-weight:500;letter-spacing:0;text-decoration:none;
+              padding:6px 12px;border-radius:8px;color:#fff;
+              background:linear-gradient(180deg,#8b5cf6,#6d3fd4);border:1px solid #7c4fe0">
+      去网页抽卡 →
+    </a>
+    <span style="font-size:12px;font-weight:400;opacity:.65;letter-spacing:0">
+      网页端需先用 QQ 发 <code>/登录 &lt;6位码&gt;</code> 登录
+    </span>
+  </h1>
   <div class="sub">输入卡牌编号（或 <code>人物编号:月龄</code>）即可出图；「随机 10 张」用来批量审不同时代 / 文化的像素场景。</div>
   <div class="status" id="status">正在读取插件状态…</div>
 
@@ -97,6 +108,10 @@
     <button id="render">出图</button>
     <button id="random" class="ghost">随机 10 张</button>
     <button id="clear" class="ghost">清缓存</button>
+    <a class="goto-web-link" href="/bcards/" target="_blank" rel="noopener"
+       style="display:inline-flex;align-items:center;padding:0 12px;border-radius:8px;
+              text-decoration:none;color:#fff;background:linear-gradient(180deg,#8b5cf6,#6d3fd4);
+              border:1px solid #7c4fe0;font-size:13px">网页抽卡</a>
   </div>
 
   <div class="grid">
