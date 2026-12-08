@@ -163,16 +163,32 @@
 
   // ---- 未登录：整页隐藏 + 登录浮层 -------------------------------------------
 
+  function forceLayerVisible() {
+    // 关键：opacity 会沿祖先链相乘，子元素的 opacity:1 救不了祖先的 opacity:0。
+    // 原版页面启动时可能给 html/body 加 opacity:0（淡入加载态），
+    // 表现就是"内容在、能长按选中复制，但看不见"。这里逐个复位。
+    try {
+      var html = document.documentElement;
+      html.style.setProperty('visibility', 'hidden', 'important');
+      html.style.setProperty('opacity', '1', 'important');
+      html.style.setProperty('filter', 'none', 'important');
+      html.style.setProperty('transform', 'none', 'important');
+      html.style.setProperty('background', '#0f0f17', 'important');
+      var body = document.body;
+      if (body) {
+        body.style.setProperty('visibility', 'hidden', 'important');
+        body.style.setProperty('opacity', '1', 'important');
+        body.style.setProperty('filter', 'none', 'important');
+        body.style.setProperty('transform', 'none', 'important');
+      }
+    } catch (e) { /* 忽略 */ }
+  }
+
   function freezePage() {
     // 原版脚本在 body 里、解析即运行，没法真正"拦"它，所以双保险：
     // 1) 整页 visibility:hidden（浮层自己再 visibility:visible）；
     // 2) window.stop() —— 多数浏览器会就此停止解析，body 里的游戏脚本根本不会执行。
-    try {
-      document.documentElement.style.visibility = 'hidden';
-      document.documentElement.style.opacity = '1';
-      document.documentElement.style.filter = 'none';
-      document.documentElement.style.background = '#0f0f17';
-    } catch (e) { /* 忽略 */ }
+    forceLayerVisible();
     try { if (window.stop) window.stop(); } catch (e2) { /* 忽略 */ }
   }
 
@@ -365,12 +381,7 @@
         loginWatchdog = null;
         return;
       }
-      try {
-      document.documentElement.style.visibility = 'hidden';
-      document.documentElement.style.opacity = '1';
-      document.documentElement.style.filter = 'none';
-      document.documentElement.style.background = '#0f0f17';
-    } catch (e) { /* 忽略 */ }
+      forceLayerVisible();
       var layer = document.getElementById(LAYER_ID);
       if (!layer) {
         showLoginLayer();
@@ -533,7 +544,7 @@
 
   // 暴露一点诊断信息（不包含 token）
   window.__bcardsBridge = {
-    version: '1.2.0-forced-visible',
+    version: '1.3.0-ancestor-opacity-fix',
     state: function () { return { loggedIn: loggedIn, revision: revision, pending: pending !== null }; },
     flush: flush
   };
