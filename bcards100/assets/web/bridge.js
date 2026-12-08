@@ -167,7 +167,12 @@
     // 原版脚本在 body 里、解析即运行，没法真正"拦"它，所以双保险：
     // 1) 整页 visibility:hidden（浮层自己再 visibility:visible）；
     // 2) window.stop() —— 多数浏览器会就此停止解析，body 里的游戏脚本根本不会执行。
-    try { document.documentElement.style.visibility = 'hidden'; } catch (e) { /* 忽略 */ }
+    try {
+      document.documentElement.style.visibility = 'hidden';
+      document.documentElement.style.opacity = '1';
+      document.documentElement.style.filter = 'none';
+      document.documentElement.style.background = '#0f0f17';
+    } catch (e) { /* 忽略 */ }
     try { if (window.stop) window.stop(); } catch (e2) { /* 忽略 */ }
   }
 
@@ -308,7 +313,16 @@
     });
 
     layer = el('div', LAYER_CSS);
-    try { layer.id = LAYER_ID; } catch (e) { /* 忽略 */ }
+    try {
+      layer.id = LAYER_ID;
+      // 原版页面在启动期可能给 html/body 设置 opacity:0、filter 或 transform（加载态），
+      // 那样连浮层一起被"透明"掉，表现为纯白屏。这里逐项强制覆盖。
+      layer.style.setProperty('visibility', 'visible', 'important');
+      layer.style.setProperty('opacity', '1', 'important');
+      layer.style.setProperty('filter', 'none', 'important');
+      layer.style.setProperty('transform', 'none', 'important');
+      layer.style.setProperty('display', 'flex', 'important');
+    } catch (e) { /* 忽略 */ }
     layer.appendChild(card);
     mount(layer);
   }
@@ -351,7 +365,12 @@
         loginWatchdog = null;
         return;
       }
-      try { document.documentElement.style.visibility = 'hidden'; } catch (e) { /* 忽略 */ }
+      try {
+      document.documentElement.style.visibility = 'hidden';
+      document.documentElement.style.opacity = '1';
+      document.documentElement.style.filter = 'none';
+      document.documentElement.style.background = '#0f0f17';
+    } catch (e) { /* 忽略 */ }
       var layer = document.getElementById(LAYER_ID);
       if (!layer) {
         showLoginLayer();
@@ -514,7 +533,7 @@
 
   // 暴露一点诊断信息（不包含 token）
   window.__bcardsBridge = {
-    version: '1.1.0-login-watchdog',
+    version: '1.2.0-forced-visible',
     state: function () { return { loggedIn: loggedIn, revision: revision, pending: pending !== null }; },
     flush: flush
   };
