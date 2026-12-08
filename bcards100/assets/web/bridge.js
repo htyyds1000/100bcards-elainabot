@@ -514,7 +514,7 @@
 
   // 暴露一点诊断信息（不包含 token）
   window.__bcardsBridge = {
-    version: '1.0.0',
+    version: '1.1.0-login-watchdog',
     state: function () { return { loggedIn: loggedIn, revision: revision, pending: pending !== null }; },
     flush: flush
   };
