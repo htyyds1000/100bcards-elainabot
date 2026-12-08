@@ -39,6 +39,8 @@
   var inFlight = false;
   var hookInstalled = false;
   var booted = false;
+  var loginWatchdog = null;
+  var LAYER_ID = '__bcards_login_layer';
   var dot = null;
   var dotState = '';
   var rawSetItem = null;
@@ -196,6 +198,9 @@
   function showLoginLayer() {
     if (layer) {
       layer.style.display = 'flex';
+      if (!layer.isConnected) {
+        try { document.documentElement.appendChild(layer); } catch (e) { /* 忽略 */ }
+      }
       return;
     }
     var card = el('div', CARD_CSS);
@@ -303,6 +308,7 @@
     });
 
     layer = el('div', LAYER_CSS);
+    try { layer.id = LAYER_ID; } catch (e) { /* 忽略 */ }
     layer.appendChild(card);
     mount(layer);
   }
@@ -330,6 +336,28 @@
     freezePage();
     showLoginLayer();
     setDot('fail');
+    startLoginWatchdog();   // 原版脚本/DOM 重排可能把浮层顶掉，这里持续兜住
+  }
+
+  // ---- 登录浮层看门狗 ------------------------------------------------------
+  // 只要还没登录成功，就保证「页面被隐藏 + 浮层在 DOM 里」。
+  // 原版 index.html 的脚本在我们之后执行，可能改 body 内容或样式，导致浮层被移除；
+  // 每 400ms 检查一次，成本可以忽略。
+  function startLoginWatchdog() {
+    if (loginWatchdog) return;
+    loginWatchdog = setInterval(function () {
+      if (loggedIn) {
+        clearInterval(loginWatchdog);
+        loginWatchdog = null;
+        return;
+      }
+      try { document.documentElement.style.visibility = 'hidden'; } catch (e) { /* 忽略 */ }
+      var layer = document.getElementById(LAYER_ID);
+      if (!layer) {
+        showLoginLayer();
+        setDot('fail');
+      }
+    }, 400);
   }
 
   // ---- 同步：拦截原版 storeSave() -------------------------------------------
@@ -465,6 +493,7 @@
       revision = typeof result.data.revision === 'number' ? result.data.revision : 0;
       writeLocalSave(result.data.save);
       loggedIn = true;
+      if (loginWatchdog) { clearInterval(loginWatchdog); loginWatchdog = null; }
       hookStorage();
       bindFlushEvents();
       setDot('ok');
@@ -493,8 +522,8 @@
   try {
     boot();
   } catch (error) {
-    // 桥接脚本自己出问题也不能把原版网页变砖：恢复显示并记录到控制台
-    revealPage();
+    // 桥接脚本自己出问题也不能把原版网页变砖：先给用户一个可点的浮层，再记录到控制台
+    try { requireLogin(); } catch (e2) { revealPage(); }
     try {
       if (window.console && window.console.error) {
         window.console.error('[bcards] bridge 启动失败', error);
