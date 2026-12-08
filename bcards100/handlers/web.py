@@ -52,7 +52,9 @@ STATE_PATH = '/api/ext/bcards100/state'
 #: 原版网页（用户自己放）与桥接脚本
 SITE_PATH = '/bcards/'
 BRIDGE_PATH = '/bcards/bridge.js'
-BRIDGE_TAG = '<script src="/bcards/bridge.js"></script>'
+# 桥接脚本**内联**注入（原来是 <script src="/bcards/bridge.js">，容易被代理/浏览器
+# 缓存成旧版本，导致"改了没生效"）。内联后 HTML 的 ETag 会随脚本变化，天然无缓存问题。
+BRIDGE_SRC_MARK = '/bcards/bridge.js'
 #: 登录态 cookie 的有效期：30 天（服务端另按 SESSION_IDLE_SECONDS 回收）
 COOKIE_MAX_AGE = 30 * 24 * 3600
 #: 写接口限频：每个 openid 在 WRITE_WINDOW 秒内最多 WRITE_LIMIT 次
@@ -464,14 +466,25 @@ def _inject_bridge(html: str) -> str:
     必须抢在原版游戏脚本之前执行（原版脚本在 body 里、解析即运行），
     所以注入点选 ``</head>``；没有 head 时退到 ``</body>``，再没有就直接放最前面。
     """
-    if '/bcards/bridge.js' in html:
-        return html  # 幂等：用户自己加过就不再重复注入
+    if 'bcards:inline-bridge' in html or '/bcards/bridge.js' in html:
+        return html  # 幂等：已经注入过
     lower = html.lower()
     for tag in ('</head>', '</body>'):
         index = lower.find(tag)
         if index >= 0:
-            return html[:index] + BRIDGE_TAG + html[index:]
-    return BRIDGE_TAG + html
+            return html[:index] + _inline_bridge_tag() + html[index:]
+    return _inline_bridge_tag() + html
+
+
+def _inline_bridge_tag() -> str:
+    """把 bridge.js 内容内联成 <script>…</script>（失败时退回外链）。"""
+    try:
+        script = _read_text(bridge_js_path())
+    except OSError:
+        return '<script src="/bcards/bridge.js"></script>'
+    # </script> 会提前结束内联脚本，必须转义
+    safe = script.replace('</script', '<\\/script')
+    return ('<!-- bcards:inline-bridge -->\n<script>\n' + safe + '\n</script>')
 
 
 _MISSING_PAGE = """<!DOCTYPE html>
