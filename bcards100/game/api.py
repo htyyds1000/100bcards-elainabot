@@ -562,16 +562,33 @@ def _market_helpers(market):
     }
 
 
+def _price_of(shop, pack_key) -> int:
+    """货架报价卖多少金币（一律走 ``game.shop.price_of``）。
+
+    **按卡包档位算，不乘张数**：``rare:3`` 与 ``rare:1`` 一个价（配置
+    ``shop.prices`` 优先，没配就按档位默认价）。拿不到价格就返回 0。
+    """
+    if shop is None:
+        return 0
+    try:
+        return max(0, int(shop.price_of(pack_key)))
+    except Exception:
+        runtime.log.warning(f'读取卡包价格失败：{pack_key}')
+        return 0
+
+
 def get_market(user_id, now_ms: int | None = None) -> dict:
     """读市场货架状态（15 分钟一个 slot）。
 
     返回
     ----
-    ``{'ok', 'offers': [{'index','key','name','count','shelf','tier','claimed'}],
+    ``{'ok', 'offers': [{'index','key','name','count','shelf','tier','price','claimed'}],
        'refresh_at', 'base_available', 'base_ready_at', 'gold_available', 'gold_need',
-       'degraded', 'reason'}``
+       'available', 'degraded', 'reason'}``
 
-    ``refresh_at`` / ``base_ready_at`` 都是毫秒时间戳（0 表示没有冷却）。
+    ``refresh_at`` / ``base_ready_at`` 都是毫秒时间戳（0 表示没有冷却）；
+    每个报价都带 ``price``（金币，按档位算，不乘张数）；``available=False`` 表示
+    没有框架经济模块 —— 价格照样显示，但货架上的报价买不了（免费渠道不受影响）。
     降级：``game.market`` 缺失时 ``ok=False, reason='pending'``、``offers`` 为空。
     """
     market = module('market')
@@ -593,6 +610,10 @@ def get_market(user_id, now_ms: int | None = None) -> dict:
         return _failed(error, offers=[])
     helpers = _market_helpers(market)
     offers = _offers_of(raw)
+    # 每个报价都标上金币价（按档位算，不乘张数）：展示与购买用同一份价格
+    shop = module('shop')
+    for offer in offers:
+        offer['price'] = _price_of(shop, offer.get('key'))
     interval = helpers['interval']
     # 下一次换货的时间：slot 起点 + 间隔
     refresh_at = (now // interval + 1) * interval
@@ -622,22 +643,162 @@ def get_market(user_id, now_ms: int | None = None) -> dict:
         'base_ready_at': base_at + helpers['base_cd'] if base_at else None,
         'gold_available': gold_available,
         'gold_need': gold_need,
+        'available': economy_ready(),
         'save': save,
     }
 
 
-def claim_offer(user_id, index: int, now_ms: int | None = None) -> dict:
-    """领取货架上的第 ``index`` 个报价（拿到的是**卡包**，不是卡）。
+async def claim_offer(user_id, index: int, now_ms: int | None = None, appid: str = '') -> dict:
+    """**花金币买下**货架上的第 ``index`` 个报价（买到的还是卡包，不是卡）。
 
-    返回 ``{'ok', 'reason', 'pack': 'kind:N', 'cards': [], 'save', 'degraded'}``；
-    ``reason`` 可能是 ``'claimed'``（已领过）/ ``'bad-index'`` / ``'pending'``。
+    与原版唯一的差别就是"要钱"：价格走 :func:`game.shop.price_of`
+    （配置 ``shop.prices`` 优先，否则档位默认价；**按档位算，不乘张数**），
+    扣费走 :mod:`game.economy`（框架 ``modules/economy`` 唯一一本账）。
+
+    顺序（任何一步失败都不会出现"扣了钱没给包"或"给了包没扣钱"）：
+
+    1. ``market.market_state`` 读货架；
+    2. 校验下标合法、这个报价还没买过；
+    3. 定价 ``shop.price_of(kind)``；
+    4. ``economy.get_balance`` 预检（不够直接返回，存档一个字节都不动）；
+    5. ``economy.deduct`` 扣费（``reason='market_buy'``）；
+    6. 扣费成功后才 ``market.claim_offer`` 落库 + ``store.put_save``；
+    7. 第 6 步出异常 → ``economy.add`` 退款并记 error 日志。
+
+    返回 ``{'ok','reason','detail','degraded','cards','save','pack','kind',
+    'cost','price','balance'}``；``reason`` 可能是 ``'claimed'``（已买过）/
+    ``'bad-index'`` / ``'no_economy'``（经济模块未加载）/
+    ``'insufficient'``（金币不够，带 ``need`` 与 ``balance``）/ ``'pending'``。
     降级：``game.market`` 缺失时 ``reason='pending'``。
     """
-    return _claim_market(user_id, 'claim_offer', int(index), now_ms)
+    market = module('market')
+    empty = {'cards': [], 'pack': None, 'kind': None,
+             'cost': 0, 'price': 0, 'balance': None}
+    if market is None:
+        return _pending(**empty)
+    fn = getattr(market, 'claim_offer', None)
+    state_fn = getattr(market, 'market_state', None) or getattr(market, 'state', None)
+    if fn is None or state_fn is None:
+        result = _pending(**empty)
+        result['detail'] = ('game.market 没有 claim_offer 函数' if fn is None
+                            else 'game.market 没有 market_state 函数')
+        return result
+    economy = _economy()
+    if economy is None or not economy_ready():
+        result = {'ok': False, 'reason': 'no_economy', 'detail': None, 'degraded': False}
+        result.update(empty)
+        return result
+    slot_index = None if isinstance(index, bool) else _as_index(index)
+    if slot_index is None:
+        result = {'ok': False, 'reason': 'bad-index', 'detail': None, 'degraded': False}
+        result.update(empty)
+        return result
+    now = int(now_ms if now_ms is not None else time.time() * 1000)
+    uid = str(user_id or '').strip() or 'unknown'
+    app = _appid_of(appid)
+    with store.with_lock(uid):
+        save = store.get_save(uid)
+        values = {'save': save, 'data': save, 'save_state': save,
+                  'user_id': uid, 'uid': uid, 'now_ms': now, 'now': now}
+        # 1) 读货架（与原版同一套规则：跨 slot 会重新铺货）
+        try:
+            state = _call(state_fn, values)
+        except Exception as error:
+            runtime.log.exception('读取市场失败')
+            return _failed(error, **empty)
+        offers = list(state.get('offers') or []) if isinstance(state, dict) else []
+        claimed = list(state.get('claimed') or []) if isinstance(state, dict) else []
+        # 2) 校验下标与"是否已经买过"（这两步都不动钱、不动存档）
+        if not 0 <= slot_index < len(offers):
+            result = {'ok': False, 'reason': 'bad-index', 'detail': None,
+                      'degraded': False, 'save': save}
+            result.update(empty)
+            return result
+        key = str(offers[slot_index])
+        kind = key.split(':')[0]
+        if slot_index in claimed:
+            result = {'ok': False, 'reason': 'claimed', 'detail': None,
+                      'degraded': False, 'save': save}
+            result.update(empty)
+            result.update({'pack': key, 'kind': kind})
+            return result
+        # 3) 定价：按档位算，不乘张数
+        price = _price_of(module('shop'), key)
+        # 4) 余额预检：不够就当场说清楚，不扣钱、不标记 claimed
+        try:
+            balance = await economy.get_balance(app, uid)
+        except economy.EconomyUnavailable:
+            result = {'ok': False, 'reason': 'no_economy', 'detail': None, 'degraded': False}
+            result.update(empty)
+            return result
+        except Exception:  # 余额查不到不影响下单：下面 deduct 才是权威判定
+            balance = None
+        if price > 0 and balance is not None and balance < price:
+            result = {'ok': False, 'reason': 'insufficient', 'detail': None,
+                      'degraded': False, 'save': save}
+            result.update(empty)
+            result.update({'pack': key, 'kind': kind, 'price': price, 'cost': price,
+                           'balance': balance, 'need': price})
+            return result
+        # 5) 扣费（只有这一步成功才继续往下走）
+        paid = {'balance': balance}
+        if price > 0:
+            try:
+                paid = await economy.deduct(app, uid, price, 'market_buy', detail=key)
+            except economy.EconomyUnavailable:
+                result = {'ok': False, 'reason': 'no_economy', 'detail': None,
+                          'degraded': False}
+                result.update(empty)
+                return result
+            except economy.InsufficientCoins as error:
+                result = {'ok': False, 'reason': 'insufficient', 'detail': None,
+                          'degraded': False, 'save': save}
+                result.update(empty)
+                result.update({'pack': key, 'kind': kind, 'price': price, 'cost': price,
+                               'balance': error.balance, 'need': error.need})
+                return result
+            except Exception as error:
+                runtime.log.exception('市场扣费失败')
+                return _failed(error, **empty)
+        # 6) 扣费成功 → 落库（标记 claimed + 卡包进 save['packs']）
+        try:
+            raw = _call(fn, dict(values, index=slot_index, i=slot_index, slot=slot_index))
+            result = _normalize_claim(raw, save)
+            if not result.get('ok'):
+                raise RuntimeError(f"市场领取失败：{result.get('reason')}")
+        except Exception as error:
+            # 7) 落库失败 → 退款（钱和包必须同进同出）
+            runtime.log.error(f'市场领取落库失败，尝试退款：{uid} {key} {price} 金币')
+            runtime.log.exception('市场领取落库失败')
+            if price > 0:
+                try:
+                    await economy.add(app, uid, price, 'market_refund', detail=key)
+                except Exception:
+                    runtime.log.exception(f'市场退款失败：{uid} {key} {price} 金币')
+            return _failed(error, **empty)
+        result.update({'kind': kind, 'price': price, 'cost': price,
+                       'balance': (paid or {}).get('balance'),
+                       'detail': None, 'degraded': False})
+        result['save'] = store.put_save(uid, save)
+        return result
+
+
+def _as_index(value):
+    """报价下标：整数（不含 bool）通过，其余返回 ``None``。"""
+    if isinstance(value, bool) or value is None:
+        return None
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return None
 
 
 def _claim_market(user_id, name: str, index=None, now_ms=None) -> dict:
-    """市场领取类动作的统一实现（模块原地改 save，这里负责落盘）。"""
+    """**免费**领取类动作的统一实现（模块原地改 save，这里负责落盘）。
+
+    只剩两条免费渠道在用：``claim_base``（每日基础包）与 ``claim_gold``
+    （等级里程碑黄金包）。货架报价要花金币，走 :func:`claim_offer`。
+    """
     market = module('market')
     if market is None:
         return _pending(cards=[], pack=None)
@@ -695,17 +856,19 @@ def _normalize_claim(raw, save: dict) -> dict:
     final_save = provided_save if provided_save is not None else save
     if provided_save is None and persons:
         _add_to_save(final_save, persons)
+    # cost/price/balance：免费渠道永远是 0 / 0 / None（付费购买由 claim_offer 覆盖）
     return {'ok': ok, 'reason': reason, 'detail': None, 'degraded': False,
-            'cards': persons, 'save': final_save, 'pack': pack_key}
+            'cards': persons, 'save': final_save, 'pack': pack_key,
+            'cost': 0, 'price': 0, 'balance': None}
 
 
 def claim_base(user_id) -> dict:
-    """领取免费基础包（5 分钟冷却，一次给 5 个）。返回结构同 :func:`claim_offer`。"""
+    """**免费**领取基础包（5 分钟冷却，一次给 5 个）。返回结构同 :func:`claim_offer`。"""
     return _claim_market(user_id, 'claim_base')
 
 
 def claim_gold(user_id) -> dict:
-    """领取等级里程碑的免费黄金名人包。返回结构同 :func:`claim_offer`。"""
+    """**免费**领取等级里程碑的黄金名人包。返回结构同 :func:`claim_offer`。"""
     return _claim_market(user_id, 'claim_gold')
 
 

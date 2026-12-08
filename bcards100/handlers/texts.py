@@ -54,19 +54,37 @@ PACK_NOT_OWNED = '🔒 你还没有这个卡包，先去市场领一个吧～'
 
 # ---- 市场 ----
 MARKET_TITLE = '🏪 市场货架'
-MARKET_HINT = '每个货架 15 分钟换一批，点按钮领取。'
+MARKET_HINT = ('每个货架 15 分钟换一批；货架上的报价要用金币买（价格按卡包档位算，'
+               '不按张数），免费渠道只有基础包与里程碑黄金包。')
 MARKET_REFRESH = '下次刷新：{minutes} 分 {seconds} 秒后'
 MARKET_OFFER = '{index}. {name}（{count} 张）'
+#: 货架报价一行：``1. 稀有包 ×3 · 120 金币``
+MARKET_OFFER_LINE = '{index}. {name} · {price} 金币'
+MARKET_OFFER_LINE_COUNT = '{index}. {name} ×{count} · {price} 金币'
+MARKET_OFFER_LINE_SOLD = '{index}. {name} · {sold}'
+MARKET_OFFER_LINE_SOLD_COUNT = '{index}. {name} ×{count} · {sold}'
+#: 已经买下的报价显示这个词（不再是"已领取"）
+MARKET_SOLD = '已购买'
+#: 免费渠道（两处照旧免费，明确标出来与"要花金币的货架"分开）
+MARKET_FREE_BASE = '🎁 免费基础包 · 免费（5 分钟一次，一次 {count} 张）'
+MARKET_FREE_GOLD = '🏅 黄金包 · 免费（{need} 级里程碑领一次）'
+MARKET_FREE_NOTE = '免费渠道：{base}　{gold}'
+#: 金币查询是框架「经济系统」插件的事，这里只给一句指路提示
+MARKET_BALANCE_HINT = '💰 点 /余额 查金币（需经济模块）'
+MARKET_NO_ECONOMY = '❌ 经济模块未加载，请联系管理员（货架报价暂时买不了，免费渠道不受影响）'
 MARKET_CLAIMED = '已领取'
 MARKET_BASE = '免费基础包'
 MARKET_GOLD = '等级黄金包'
 MARKET_EMPTY = '这一批已经领完了，等下次刷新吧。'
-MARKET_CLAIMED = '✔️ 这个货架的报价你已经领过了。'
+MARKET_CLAIMED = '✔️ 这个货架的报价你已经买过了。'
 MARKET_BASE_COOLDOWN = '⏳ 基础包还在冷却，5 分钟后再来～'
 MARKET_GOLD_LEVEL = '🏅 黄金包要到 {need} 级才能领（每到一个等级里程碑一次）。'
-MARKET_GOT_PACK = '📦 领到 {name} ×{count} 个，去 /抽卡 开掉吧！'
+MARKET_GOT_PACK = '📦 领到 {name} ×{count} 个（免费），去 /抽卡 开掉吧！'
+#: 花金币买下货架报价（``{balance}`` 是买完之后的余额，属于操作结果回显）
+MARKET_BOUGHT = '📦 买好了：{name} ×{count} 个，花了 {cost} 金币，余额 {balance}。去 /抽卡 开掉吧！'
+MARKET_NOT_ENOUGH = '💸 金币不够：这个报价要 {cost} 金币，你只有 {balance}。（点 /余额 查金币）'
 MARKET_BAD_OFFER = '❓ 这个货架编号不对，点刷新再看看。'
-MARKET_CLAIM_FAILED = '😵 这次没领到，稍后再试一次吧。'
+MARKET_CLAIM_FAILED = '😵 这次没买成，稍后再试一次吧。'
 
 # ---- 商店（金币买卡包；市场那套免费领取照旧保留） ----
 SHOP_TITLE = '🛒 卡包商店'
@@ -203,7 +221,7 @@ HELP_TITLE = '📖 指令一览'
 HELP_LINES = [
     '/抽卡 开当前卡包',
     '/卡包 选择卡包',
-    '/市场 15 分钟货架（免费基础包 / 黄金包）',
+    '/市场 15 分钟货架（报价用金币买；免费基础包 / 黄金包）',
     '/商店 金币买卡包',
     '/买 <卡包> [数量] 买卡包',
     '/拍卖 <编号> <起拍价> 上架自己的卡',
@@ -379,20 +397,52 @@ def trophy_lines(result: dict) -> list[str]:
     return lines
 
 
+def market_offer_line(offer: dict) -> str:
+    """货架上的一个报价（要花金币）：``1. 稀有包 ×3 · 120 金币`` / ``· 已购买``。
+
+    价格是**按卡包档位**算的（``rare:3`` 与 ``rare:1`` 一个价），所以这里不乘张数。
+    """
+    index = int(offer.get('index') or 0) + 1
+    name = offer.get('name') or '卡包'
+    count = offer.get('count')
+    price = int(offer.get('price') or 0)
+    if offer.get('claimed'):
+        template = MARKET_OFFER_LINE_SOLD_COUNT if count else MARKET_OFFER_LINE_SOLD
+        return template.format(index=index, name=name, count=count, sold=MARKET_SOLD)
+    if price > 0:
+        template = MARKET_OFFER_LINE_COUNT if count else MARKET_OFFER_LINE
+        return template.format(index=index, name=name, count=count, price=price)
+    # 没定价的卡包（正常不会出现在货架上）——至少别把价格写成 0
+    return (MARKET_OFFER_LINE_SOLD_COUNT if count else MARKET_OFFER_LINE_SOLD).format(
+        index=index, name=name, count=count, sold=TILE_FREE)
+
+
+def market_free_line(result: dict) -> str:
+    """免费渠道一行：两处免费包（基础包 / 里程碑黄金包）都明确标"免费"。"""
+    count = 5
+    try:  # 只为了拿 BASE_GIFT_N；模块缺失也不该影响展示
+        from ..game import market as market_module
+
+        count = int(getattr(market_module, 'BASE_GIFT_N', count) or count)
+    except Exception:
+        pass
+    base = MARKET_FREE_BASE.format(count=count)
+    gold = MARKET_FREE_GOLD.format(need=int(result.get('gold_need') or 10))
+    return MARKET_FREE_NOTE.format(base=base, gold=gold)
+
+
 def market_lines(result: dict, refresh_text: str | None = None) -> list[str]:
-    """``/市场`` 的文字内容。"""
+    """``/市场`` 的文字内容（货架报价带金币价，末尾点出两处免费渠道）。"""
     lines = []
     if refresh_text:
         lines.append(refresh_text)
     offers = result.get('offers') or []
     if offers:
         for offer in offers:
-            state = f"（{MARKET_CLAIMED}）" if offer.get('claimed') else (
-                '（免费）' if offer.get('free') else '')
-            lines.append(f"{int(offer.get('index') or 0) + 1}. "
-                         f"{offer.get('name') or '卡包'}{state}")
+            lines.append(market_offer_line(offer))
     else:
         lines.append(MARKET_EMPTY)
+    lines.append(market_free_line(result))
     return lines
 
 

@@ -379,7 +379,7 @@ async def act_switch_pack(event, pack_key: str):
 
 
 async def act_market(event):
-    """市场：15 分钟货架。"""
+    """市场：15 分钟货架（报价要花金币买；基础包 / 黄金包照旧免费）。"""
     result = await _run(api.get_market, _uid(event))
     refresh_text = None
     refresh_at = result.get('refresh_at')
@@ -393,18 +393,25 @@ async def act_market(event):
         return await _send(event, image=image, caption=texts.MARKET_TITLE,
                            body='\n'.join(lines), buttons_rows=buttons.main_menu())
     lines = texts.market_lines(result, refresh_text)
+    can_buy = result.get('available', True)
+    if not can_buy:  # 价格照常显示，但要先说清楚现在买不了
+        lines.insert(0, texts.MARKET_NO_ECONOMY)
     offers = result.get('offers') or []
     tiles = [{
         'title': offer.get('name'),
-        'sub': (texts.TILE_CLAIMED if offer.get('claimed')
-                else (texts.TILE_FREE if offer.get('free') else '')),
+        'sub': (texts.MARKET_SOLD if offer.get('claimed')
+                else (f"{int(offer.get('price') or 0)} 金币" if int(offer.get('price') or 0) > 0
+                      else texts.TILE_FREE)),
         'note': str(int(offer.get('index') or 0) + 1),
         'tier': int(offer.get('tier') or 0),
         'artLabel': texts.shelf_label(offer.get('shelf')),
     } for offer in offers]
+    footer = ' · '.join(part for part in (
+        refresh_text,
+        texts.MARKET_BALANCE_HINT if can_buy else texts.NO_ECONOMY_SHORT) if part)
     try:
         image = await _run(service.render_market_png, tiles, width=None,
-                           title=texts.MARKET_TITLE, footer=refresh_text or '')
+                           title=texts.MARKET_TITLE, footer=footer)
     except Exception:
         runtime.log.exception('市场图渲染失败')
         image = await _notice(texts.MARKET_TITLE, lines)
@@ -414,8 +421,18 @@ async def act_market(event):
 
 
 async def act_claim(event, index):
-    """领取货架报价（按钮 bc:claim:<i>）。"""
-    result = await _run(api.claim_offer, _uid(event), int(index))
+    """买下货架报价（按钮 ``bc:claim:<i>``）：花金币买，成功后卡包进存档。"""
+    try:
+        result = await asyncio.wait_for(
+            api.claim_offer(_uid(event), int(index),
+                            appid=str(getattr(event, 'appid', '') or '')),
+            timeout=ACTION_TIMEOUT)
+    except asyncio.TimeoutError:
+        await event.reply(texts.ERROR_TIMEOUT, buttons=buttons.main_menu())
+        return None
+    except Exception:
+        runtime.log.exception('购买货架报价失败')
+        result = {'ok': False, 'reason': 'error'}
     await _claim_result(event, result)
 
 
@@ -443,6 +460,18 @@ def _pack_name_count(pack) -> tuple[str, int]:
     return name, max(1, count)
 
 
+def _free_pack_count(pack, count: int) -> int:
+    """免费渠道实际给了几个包：基础包一次给 ``BASE_GIFT_N`` 个（键名里写的是 1 张/包）。"""
+    text = str(pack or '')
+    try:
+        from ..game import market as market_module
+    except Exception:
+        return max(1, int(count or 1))
+    if text == getattr(market_module, 'BASE_GIFT', 'base:1'):
+        return int(getattr(market_module, 'BASE_GIFT_N', 5) or 5)
+    return max(1, int(count or 1))
+
+
 async def _claim_result(event, result):
     """领取类动作的统一回复：领到卡 → 出卡面；领到卡包 → 出提示图；失败 → 说明原因。"""
     cards = result.get('cards') or []
@@ -463,13 +492,23 @@ async def _claim_result(event, result):
     reason = result.get('reason')
     if result.get('ok') and result.get('pack'):
         name, count = _pack_name_count(result['pack'])
-        line = texts.MARKET_GOT_PACK.format(name=name, count=count)
+        if int(result.get('cost') or 0) > 0:  # 货架报价：花金币买的
+            line = texts.MARKET_BOUGHT.format(name=name, count=count,
+                                              cost=int(result.get('cost') or 0),
+                                              balance=int(result.get('balance') or 0))
+        else:                                  # 免费渠道：基础包 / 黄金包
+            line = texts.MARKET_GOT_PACK.format(name=name,
+                                                count=_free_pack_count(result['pack'], count))
     else:
         line = {
             'claimed': texts.MARKET_CLAIMED,
             'cooldown': texts.MARKET_BASE_COOLDOWN,
             'level': texts.MARKET_GOLD_LEVEL.format(need=market.get('gold_need') or 10),
             'bad-index': texts.MARKET_BAD_OFFER,
+            'no_economy': texts.MARKET_NO_ECONOMY,
+            'insufficient': texts.MARKET_NOT_ENOUGH.format(
+                cost=int(result.get('cost') or result.get('need') or 0),
+                balance=int(result.get('balance') or 0)),
             'pending': texts.PENDING,
         }.get(reason, texts.MARKET_CLAIM_FAILED)
     image = await _notice(texts.MARKET_TITLE, [line])

@@ -11,6 +11,10 @@
 两段的顺序固定为 config.js 在前、bridge 在后（bridge 靠 ``window.BCARDS_API_BASE``
 判断自己是同源部署还是 GitHub Pages 那种跨域部署）。
 
+**幂等但不僵化**：已经合成过的话，会拿页面里那段内联脚本跟当前 ``bridge.js``
+比对——内容一样才跳过，改动过就**就地替换**（否则改了 bridge.js 却以为没生效，
+是最难查的一种坑）。替换时不动原版页面的其它任何一个字节。
+
 之后 ``/bcards/`` 直接返回这份文件即可，服务端不再做字符串注入。
 """
 from __future__ import annotations
@@ -50,28 +54,67 @@ def _insert_before_head(html: str, block: str) -> str:
     return block + html
 
 
+def _escaped_bridge() -> str:
+    """当前 ``bridge.js`` 的内联形态（``</script`` 必须转义，否则会提前结束内联脚本）。"""
+    bridge = (ROOT / 'assets' / 'web' / 'bridge.js').read_text(encoding='utf-8')
+    return bridge.replace('</script', '<\\/script')
+
+
+def _inline_span(html: str):
+    """已合成的页面里，内联 bridge 段落的 ``(内容起点, 内容终点)``；找不到返回 ``None``。"""
+    at = html.find(MARK)
+    if at < 0:
+        return None
+    open_at = html.find('<script>', at)
+    if open_at < 0:
+        return None
+    start = open_at + len('<script>')
+    # bridge.js 里的 ``</script`` 都已被转义，所以这里遇到的第一个就是段落结尾
+    end = html.find('</script>', start)
+    if end < 0:
+        return None
+    return start, end
+
+
+def _replace_inline_bridge(html: str, script: str):
+    """把旧的内联 bridge 内容换成新的；结构异常返回 ``None``。"""
+    span = _inline_span(html)
+    if span is None:
+        return None
+    start, end = span
+    return html[:start] + '\n' + script + '\n' + html[end:]
+
+
 def build(source: Path, out: Path) -> int:
     html = source.read_text(encoding='utf-8', errors='replace')
+    script = _escaped_bridge()
     has_base = CONFIG_MARK in html or CONFIG_TAG in html
     has_bridge = MARK in html
-    if has_base and has_bridge:
-        print(f'已经内联过，跳过：{out}')
+    if has_bridge:
+        # 已经合成过：**内容没变才跳过**。bridge.js 改过就必须就地替换，
+        # 否则"改了没生效"（7MB 页面里躺着的还是旧脚本，怎么刷新都没用）。
+        span = _inline_span(html)
+        if span is not None and html[span[0]:span[1]].strip() == script.strip():
+            print(f'已经内联过且 bridge.js 没变化，跳过：{out}')
+            return 0
+        replaced = _replace_inline_bridge(html, script)
+        if replaced is None:
+            print(f'{out} 里的内联 bridge 段落结构异常（找不到 {MARK} 或它的 <script> 块），'
+                  f'无法就地更新：请删掉它再从原版 index.html 重新合成', file=sys.stderr)
+            return 1
+        if not has_base:   # 极端情况：有内联 bridge 但少了 config.js，补在最前面
+            replaced = replaced.replace(MARK, CONFIG_MARK + '\n' + CONFIG_TAG + '\n' + MARK, 1)
+        out.parent.mkdir(parents=True, exist_ok=True)
+        out.write_bytes(replaced.encode('utf-8'))
+        print(f'已更新内联 bridge.js（{len(script) / 1024:.0f} KB）：{out}')
+        print(f'输出文件大小：{out.stat().st_size / 1024 / 1024:.1f} MB')
         return 0
 
-    bridge_block = ''
-    if not has_bridge:
-        bridge = (ROOT / 'assets' / 'web' / 'bridge.js').read_text(encoding='utf-8')
-        bridge_block = (MARK + '\n<script>\n'
-                        + bridge.replace('</script', '<\\/script') + '\n</script>\n')
-
+    bridge_block = MARK + '\n<script>\n' + script + '\n</script>\n'
     if has_base:
         # 只差 bridge：直接插在 </head> 之前（config.js 早已在它前面）
         html = _insert_before_head(html, bridge_block)
         print(f'已补内联 bridge.js：{out}')
-    elif has_bridge:
-        # 只差 config.js：必须插到内联 bridge **之前**，否则 bridge 读不到 BCARDS_API_BASE
-        html = html.replace(MARK, CONFIG_MARK + '\n' + CONFIG_TAG + '\n' + MARK, 1)
-        print(f'已补外链 config.js：{out}')
     else:
         block = CONFIG_MARK + '\n' + CONFIG_TAG + '\n' + bridge_block
         html = _insert_before_head(html, block)

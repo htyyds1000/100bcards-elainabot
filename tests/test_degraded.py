@@ -40,7 +40,8 @@ def test_market_pending(data_dir, no_play_modules):
     market = api.get_market('degraded-user')
     assert market['ok'] is False
     assert market['reason'] == 'pending'
-    claim = api.claim_offer('degraded-user', 0)
+    # 货架报价现在是"花金币买"的异步动作（降级时仍然直接回 pending）
+    claim = asyncio.run(api.claim_offer('degraded-user', 0))
     assert claim['reason'] == 'pending'
 
 

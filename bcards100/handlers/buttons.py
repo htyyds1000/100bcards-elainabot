@@ -101,13 +101,19 @@ def pack_menu(items, page: int = 0, per_page: int = PACK_PER_PAGE) -> list[list[
 
 
 def market_menu(result: dict) -> list[list[dict]]:
-    """市场键盘：报价领取 + 免费基础包 / 黄金包。"""
+    """市场键盘：报价（花金币买）+ 免费基础包 / 黄金包。
+
+    按钮 data（``bc:claim:<i>``）一个字都没变，只在文字里带上金币价，
+    让"要花钱"这件事在键盘上就看得见；已买下的标 ✔️。
+    """
     rows: list[list[dict]] = []
     row: list[dict] = []
     for offer in result.get('offers') or []:
         index = int(offer.get('index') or 0)
         mark = '✔️' if offer.get('claimed') else ''
-        row.append(_callback(f"{mark}{index + 1}.{str(offer.get('name') or '卡包')[:6]}",
+        price = int(offer.get('price') or 0)
+        tail = f'·{price}' if price > 0 and not offer.get('claimed') else ''
+        row.append(_callback(f"{mark}{index + 1}.{str(offer.get('name') or '卡包')[:5]}{tail}",
                              f'claim:{index}', 4 if offer.get('tier') else 1))
         if len(row) >= 2:
             rows.append(row)
@@ -118,7 +124,7 @@ def market_menu(result: dict) -> list[list[dict]]:
     if result.get('base_available'):
         extra.append(_callback('🎁 免费基础包', 'base', 4))
     if result.get('gold_available'):
-        extra.append(_callback('🏅 黄金包', 'gold', 4))
+        extra.append(_callback('🏅 免费黄金包', 'gold', 4))
     if extra:
         rows.append(extra)
     rows.append([_callback('🔄 刷新', 'market'), _callback('🎴 抽卡', 'draw', 4),

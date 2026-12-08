@@ -12,7 +12,12 @@
     - ``POST /api/ext/bcards100/state`` + ``Authorization: Bearer <TOKEN>`` → 写存档
       （异步请求，预检白名单里已放行 ``Authorization``）
     - 兼容：``POST /api/ext/bcards100/login/new`` + ``/login/poll``（6 位码网页发起式登录）
-    - ``GET  /api/ext/bcards100/login/whoami``   → ``{openid(掩码), cards}``，未登录 401
+    - ``GET  /api/ext/bcards100/login/whoami``   → ``{openid(掩码), user_id(完整 openid), cards}``，
+      未登录 401（``user_id`` 供网页拼 QQ 头像地址）
+* **插件总开关**（``enabled: false``）：所有 ``/api/ext/bcards100/**`` 回 **503** +
+  ``{"ok": false, "reason": "disabled", "error": "插件已关闭，网页暂不可用"}``；
+  ``GET /bcards/`` 直接回一页静态"插件已关闭"（HTTP 200、不注入 bridge、不读 7MB 页面、
+  页面带 ``data-bcards="disabled"``）。见 :func:`is_disabled` / :func:`disabled_page`。
 * **认证三通道**（优先级 ``Authorization`` > ``?token=`` > cookie，见
   :func:`game.auth.token_from_request`）：不用 cookie 做跨域会话 —— iOS Safari
   默认阻止第三方 cookie，所以主路径是"URL 里的 token / Authorization 头"。
@@ -126,6 +131,40 @@ def unregister() -> None:
     # /bcards/ 与 /bcards/bridge.js 挂在 aiohttp 应用路由上（框架只收 /api/ext/**），
     # aiohttp 不支持安全地"摘掉"已注册路由，所以保留：插件重新加载后会复用它们，
     # 插件卸载后由 :func:`_dispatch_current` 回 503。
+
+
+# ---------------------------------------------------------------------------
+# 插件总开关（``enabled: false``）：网页端要给**明确的一页提示**，不能黑屏 / 报错
+# ---------------------------------------------------------------------------
+# 关掉插件后：
+#   * ``/api/ext/bcards100/**`` 一律 503 + ``{"ok":false,"reason":"disabled",...}``
+#     （``reason`` 是给 bridge.js 用的机器可读标记，网页据此区分"插件关闭"和"网络不通"）；
+#   * ``/bcards/`` 直接返回一页静态说明（HTTP **200**，避免浏览器把它当错误页，
+#     也避免白等 7MB 的原版页面下载）——页面里带 ``data-bcards="disabled"`` 便于排查。
+#: 关闭时的机器可读原因（前端 bridge.js 认这个值）
+DISABLED_REASON = 'disabled'
+#: 关闭时的中文说明（接口与静态页共用同一句）
+DISABLED_ERROR = '插件已关闭，网页暂不可用'
+
+
+def is_disabled() -> bool:
+    """插件总开关是否已关闭；读配置失败时按"开着"处理（配置抖动不该把网页锁死）。"""
+    try:
+        return not runtime.enabled()
+    except Exception:
+        runtime.log.warning('读取插件总开关失败，按"已开启"处理')
+        return False
+
+
+def disabled_response() -> web.Response:
+    """关闭状态下所有接口的统一响应：503 + 结构化 JSON（登录/状态/预览都一样）。
+
+    ``ensure_ascii=False``：中文原样输出（默认会被转成 ``\\uXXXX``），
+    运维 ``curl`` 一眼就能看懂，不用再找工具解码。
+    """
+    return web.json_response(
+        {'ok': False, 'reason': DISABLED_REASON, 'error': DISABLED_ERROR}, status=503,
+        dumps=lambda payload: json.dumps(payload, ensure_ascii=False))
 
 
 def _png_base64(png: bytes) -> str:
@@ -314,9 +353,18 @@ def _apply_cors(request: web.Request, response: web.Response) -> web.Response:
 
 
 def _cors_wrap(handler):
-    """给处理函数统一套上"回程补 CORS 头"（401/403/409/429 也一样补）。"""
+    """给处理函数统一套上"插件总开关闸门 + 回程补 CORS 头"（401/403/409/429/503 也一样补）。
+
+    关掉插件时这里直接短路成 503：所有 ``/api/ext/bcards100/**`` 接口行为一致，
+    而且**照样带上 CORS 头**——否则托管在 GitHub Pages 的网页读不到那段 JSON，
+    只能退化显示"连不上服务器"这种含糊文案。
+    """
 
     async def wrapped(request: web.Request):
+        if request.method != 'OPTIONS' and is_disabled():
+            # 预检（OPTIONS）故意放行：浏览器先要过预检才会发真正的请求，
+            # 预检也被 503 的话页面只会看到 CORS 报错，看不到"插件已关闭"。
+            return _apply_cors(request, disabled_response())
         response = await handler(request)
         if isinstance(response, web.Response):
             return _apply_cors(request, response)
@@ -507,11 +555,17 @@ async def api_login_whoami(request: web.Request):
 
 
 def _whoami_payload(openid: str) -> dict:
+    """登录身份：``openid`` 是掩码（给人看），``user_id`` 是完整 openid（给头像用）。
+
+    ``user_id`` 就是存档的 user key，也就是本 token 自己的身份 —— 拿 token 的人本来
+    就拥有它，所以回给网页不算额外泄露；页面只把它拼进 QQ 官方头像地址，不落盘。
+    """
     save = store.get_save(openid)
     keys = save.get('keys') if isinstance(save, dict) else None
     return {
         'ok': True,
         'openid': auth.mask_openid(openid),
+        'user_id': openid,
         'cards': len(keys) if isinstance(keys, list) else 0,
         'revision': webstate.peek_revision(openid),
     }
@@ -659,6 +713,24 @@ def config_js_path() -> str:
     return runtime.resource_path('assets/web/config.js')
 
 
+#: 网页左上角头像用的默认 QQ 官号 AppID（= 本机器人）
+QLOGO_DEFAULT_APPID = '102000590'
+
+
+def qlogo_appid() -> str:
+    """``web.qlogo_appid``（纯数字字符串）；配置缺失或写错时退回 :data:`QLOGO_DEFAULT_APPID`。
+
+    头像地址规则：``https://q.qlogo.cn/qqapp/<appid>/<openid>/100?time=<毫秒>``，
+    前端拼串（见 ``assets/web/bridge.js`` 的 ``qlogoUrl``），服务端只负责下发这个 appid。
+    """
+    try:
+        raw = str(runtime.config_get('web.qlogo_appid', QLOGO_DEFAULT_APPID) or '')
+    except Exception:
+        raw = ''
+    digits = ''.join(ch for ch in raw if ch.isdigit())
+    return digits or QLOGO_DEFAULT_APPID
+
+
 def _inject_bridge(html: str) -> str:
     """在 ``</head>`` 之前插入 ``bridge.js``。
 
@@ -730,6 +802,48 @@ def _missing_page(detail: str = '') -> str:
     return _MISSING_PAGE.replace('__DETAIL__', detail or '当前路径：' + site_index_path())
 
 
+#: 插件关闭时的静态页（**不注入 bridge、不读 7MB 原版页面**，纯 CSS 居中卡片）。
+#: ``<body data-bcards="disabled">`` 是给排查用的机器可读标记（也方便 grep / 外部监控）。
+_DISABLED_PAGE = """<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="robots" content="noindex">
+<title>1000亿分之一 · 插件已关闭</title>
+<style>
+  html,body{margin:0;height:100%;background:#07070d;color:#e8e6f0;
+    font:16px/1.7 -apple-system,BlinkMacSystemFont,"PingFang SC","Microsoft YaHei",sans-serif}
+  .wrap{min-height:100%;display:flex;align-items:center;justify-content:center;
+    padding:24px;box-sizing:border-box}
+  .card{width:100%;max-width:380px;background:#12121c;border:1px solid #2b2b40;
+    border-radius:16px;padding:26px 22px;box-sizing:border-box;text-align:center;
+    box-shadow:0 20px 60px rgba(0,0,0,.55)}
+  .icon{font-size:30px;line-height:1;margin-bottom:12px}
+  h1{font-size:19px;line-height:1.45;margin:0 0 12px}
+  p{margin:0;color:#a9a7bd;font-size:14px;word-break:break-word}
+  .tip{margin-top:14px;color:#6f6d85;font-size:12px}
+</style>
+</head>
+<body data-bcards="disabled">
+<div class="wrap">
+  <div class="card">
+    <div class="icon">🛠</div>
+    <h1>1000亿分之一 · 插件已关闭</h1>
+    <p>管理员已关闭本插件，网页端暂不可用。请在 QQ 里联系管理员。</p>
+    <p class="tip">存档没有丢：重新开启插件后刷新本页就能接着玩。</p>
+  </div>
+</div>
+</body>
+</html>
+"""
+
+
+def disabled_page() -> str:
+    """插件关闭时的整页提示（HTTP 200，浏览器不会当成错误页）。"""
+    return _DISABLED_PAGE
+
+
 _inject_cache: dict = {'key': None, 'html': None}
 
 
@@ -760,7 +874,15 @@ def _read_text(path: str) -> str:
 
 
 async def _site_html(request: web.Request):
-    """``GET /bcards/``：原版 index.html + 注入的 ``bridge.js``。"""
+    """``GET /bcards/``：原版 index.html + 注入的 ``bridge.js``；插件关闭时给一页静态提示。"""
+    if is_disabled():
+        # 关闭时**不注入 bridge、也不读那 7MB**：直接一页静态提示，HTTP 200。
+        # Cache-Control 必须是 no-store —— 否则浏览器会把"已关闭"缓存下来，
+        # 重新开启后用户刷新还是看到关闭页。
+        return web.Response(
+            status=200, content_type='text/html', charset='utf-8',
+            body=disabled_page().encode('utf-8'),
+            headers={'Cache-Control': 'no-store, must-revalidate'})
     try:
         html = await asyncio.to_thread(_site_html_text)
     except Exception:
@@ -798,6 +920,11 @@ async def _site_config(request: web.Request):
 
     同源部署时内容是 ``window.BCARDS_API_BASE = '';``（接口走相对路径）；
     托管到 GitHub Pages 时把它改成插件的 https 域名。
+
+    末尾再追加一行 ``BCARDS_QLOGO_APPID``：值来自配置 ``web.qlogo_appid``（默认
+    102000590），写进页面后 bridge.js 拼头像地址时用它。追加在文件内容**之后**，
+    所以配置文件里写死的那行会被覆盖，改配置不必改静态文件（GitHub Pages 上那份
+    config.js 由 publish_pages.sh 生成，没有这一行时 bridge.js 用内置默认值）。
     """
     try:
         script = await asyncio.to_thread(_read_text, config_js_path())
@@ -805,6 +932,7 @@ async def _site_config(request: web.Request):
         runtime.log.warning(f'读取 config.js 失败: {error}')
         # 没有这个文件也不该把页面弄挂：回一句空配置，bridge 会按同源处理
         script = "window.BCARDS_API_BASE = '';\n"
+    script = script.rstrip() + f"\nwindow.BCARDS_QLOGO_APPID = '{qlogo_appid()}';\n"
     return web.Response(
         text=script, content_type='application/javascript', charset='utf-8',
         headers={'Cache-Control': 'no-cache'})

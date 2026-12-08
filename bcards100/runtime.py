@@ -43,6 +43,9 @@ DEFAULT_CONFIG = {
         # 网页地址：`/登录` 回复的登录链接就是「这个地址 + #token=<令牌>」。
         # 必须是玩家手机能打开的 **https** 地址，结尾斜杠可有可无（代码会补齐）。
         'site_url': 'https://htyyds1000.github.io/100bcards-elainabot/',
+        # 网页左上角头像用的 QQ 官号 AppID（q.qlogo.cn/qqapp/<appid>/<openid>/100）。
+        # 默认 102000590 = 本机器人；换成别的机器人就改这里（接口会把值下发到 config.js）。
+        'qlogo_appid': 102000590,
     },
     'shop': {
         # 卡包售价（金币）：键可以是卡包 key（'cnRare'）也可以是档位（'normal'/'blue'…），
@@ -92,6 +95,10 @@ CONFIG_COMMENTS = {
         'site_url': (
             '网页地址：QQ 里发 /登录 时回复的登录链接 = 这个地址 + #token=<令牌>；'
             '默认是 GitHub Pages 上那份，写自己的域名也行（结尾斜杠可有可无）'
+        ),
+        'qlogo_appid': (
+            '网页左上角头像的 QQ 官号 AppID（头像地址 q.qlogo.cn/qqapp/<appid>/<openid>/100），'
+            '默认 102000590；换成别的机器人再改这里'
         ),
     },
     'shop': {
