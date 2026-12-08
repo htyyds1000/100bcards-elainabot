@@ -6,10 +6,17 @@
     - ``?id=...&format=json`` → ``application/json``（完整字段 + base64 图）
     - ``?count=10&seed=42`` → 随机 10 张，返回 JSON 列表
 * 接口：``GET /api/ext/bcards100/status`` → 模块就绪状态 / 缓存 / 配置
-* 网页端登录（会话式，不是绑定）：
-    - ``POST /api/ext/bcards100/login/new``      → ``{code, expires_in}``
-    - ``POST /api/ext/bcards100/login/poll``     → ``{token}`` / ``202`` 待确认 / ``410`` 作废
+* 网页端登录（v2：**私聊 ``/登录`` 拿带 token 的链接**，见 :mod:`handlers.login`）：
+    - ``GET  /api/ext/bcards100/state?token=<TOKEN>``  → 读存档（**简单请求，无预检**，
+      所以网页首屏能用同步 XHR 预取）
+    - ``POST /api/ext/bcards100/state`` + ``Authorization: Bearer <TOKEN>`` → 写存档
+      （异步请求，预检白名单里已放行 ``Authorization``）
+    - 兼容：``POST /api/ext/bcards100/login/new`` + ``/login/poll``（6 位码网页发起式登录）
     - ``GET  /api/ext/bcards100/login/whoami``   → ``{openid(掩码), cards}``，未登录 401
+* **认证三通道**（优先级 ``Authorization`` > ``?token=`` > cookie，见
+  :func:`game.auth.token_from_request`）：不用 cookie 做跨域会话 —— iOS Safari
+  默认阻止第三方 cookie，所以主路径是"URL 里的 token / Authorization 头"。
+  cookie 通道保留给同源部署（``/login/poll`` 仍会下发 ``httpOnly`` cookie）。
 * 存档托管（服务端 sqlite 是唯一权威来源）：
     - ``GET  /api/ext/bcards100/state``          → ``{save, revision}``
     - ``POST /api/ext/bcards100/state``          → 200 / **409**（附最新 ``save, revision``）
@@ -20,8 +27,9 @@
   来自其它源时 token cookie 用 ``SameSite=None; Secure``（同源仍是 ``Lax``）。
   没配白名单 = 空列表 = 只支持同源，行为与以前完全一致。
 
-token 只走 ``httpOnly`` cookie（``bcards_token``），不进 URL、不打日志。
-``key`` 必须全局唯一，``main.on_unload`` 会调用 :func:`unregister` 注销页面与路由。
+token 绝不写日志；cookie 通道之外它只出现在用户手里的链接（hash 片段）与
+``?token=`` 查询参数里。``key`` 必须全局唯一，``main.on_unload`` 会调用
+:func:`unregister` 注销页面与路由。
 """
 
 from __future__ import annotations
@@ -76,9 +84,11 @@ SAVE_KEY = 'human-archive-pixel-2'
 #: 预览页允许的宽度（与前端下拉框一致）
 WIDTHS = (640, 760, 900, 1080)
 
-#: 跨域预检（OPTIONS）返回的固定内容：bridge.js 只会发 GET / 带 JSON 的 POST
+#: 跨域预检（OPTIONS）返回的固定内容：bridge.js 会发 GET 与"带 Authorization 的 JSON POST"
 CORS_METHODS = 'GET, POST, OPTIONS'
-CORS_HEADERS = 'Content-Type'
+#: 写接口用 ``Authorization: Bearer <token>``，所以这个头必须在白名单里，
+#: 否则浏览器会在预检阶段就把 POST 拦掉（报"不被允许的请求头"）。
+CORS_HEADERS = 'Content-Type, Authorization'
 #: 让浏览器把预检结果缓存 10 分钟，省掉每次写存档前的一次 OPTIONS
 CORS_MAX_AGE = '600'
 
@@ -348,7 +358,10 @@ async def api_status(request: web.Request):
 
 
 # ---------------------------------------------------------------------------
-# 网页端登录：登录码 → QQ 里 /登录 <码> → 网页换 token
+# 网页端登录（兼容路径）：网页要 6 位码 → QQ 里 /登录 <码> → 网页轮询换 token
+#
+# 主路径已经改成"QQ 私聊发 /登录 → 机器人回带 token 的链接"（见 handlers/login.py），
+# 这三条接口保留是为了老链接、老脚本和"网页发起式登录"还能用。
 # ---------------------------------------------------------------------------
 
 
@@ -374,11 +387,14 @@ async def _read_json(request: web.Request):
 
 def _set_token_cookie(response: web.Response, token: str,
                       cross_site: bool = False) -> web.Response:
-    """把 token 写进 ``httpOnly`` cookie（不进 URL、不进日志、不进 localStorage）。
+    """把 token 写进 ``httpOnly`` cookie（**同源部署的兼容通道**）。
+
+    主路径（GitHub Pages + 插件域名这种跨域部署）不用 cookie：iOS Safari 默认阻止
+    第三方 cookie，所以网页用链接里的 token（localStorage）→ ``?token=`` / ``Bearer``。
+    这里仍然下发 cookie，让"页面由插件自己发"的同源部署一切照旧。
 
     ``cross_site=True``（请求来自 GitHub Pages 等其它源）时必须 ``SameSite=None; Secure``：
-    SameSite 默认的 ``Lax`` 在跨站 XHR 里根本不会被带上，网页会一直显示"未登录"。
-    ``Secure`` 要求接口本身跑在 https 上——这就是部署文档强调必须上 HTTPS 的原因。
+    SameSite 默认的 ``Lax`` 在跨站 XHR 里根本不会被带上。
     """
     kwargs = {'max_age': COOKIE_MAX_AGE, 'path': '/', 'httponly': True}
     if cross_site:
@@ -405,9 +421,18 @@ def _clear_token_cookie(response: web.Response,
 
 
 async def _current_user(request: web.Request):
-    """从 cookie 解出 openid；未登录返回 ``(None, 401 响应)``。"""
+    """解出请求里的 openid；未登录返回 ``(None, 401 响应)``。
+
+    认证三通道（优先级由 :func:`game.auth.token_from_request` 决定）::
+
+        Authorization: Bearer <token>   ← 写接口用（异步请求，允许预检）
+        ?token=<token>                  ← 读接口用（简单请求，无预检，可同步 XHR）
+        Cookie: bcards_token=<token>    ← 同源部署的兼容通道
+
+    token 的读取放在事件循环里（只是读属性），校验/续期落库走线程池。
+    """
     cross_site = _cross_site(request)
-    token = (request.cookies.get(auth.TOKEN_COOKIE) or '').strip()
+    token, _source = auth.token_from_request(request)
     openid = None
     if token:
         try:
@@ -418,7 +443,7 @@ async def _current_user(request: web.Request):
     if not openid:
         # 未授权的跨域请求同样是 401：只回一句错误说明，不带任何存档字段
         return None, _clear_token_cookie(
-            _error('未登录：请先在网页上获取登录码，并在 QQ 里发给机器人确认', 401),
+            _error('未登录或登录已失效：请在 QQ 私聊里给我发 /登录，再点它回复的链接打开网页', 401),
             cross_site)
     return openid, None
 

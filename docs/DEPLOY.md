@@ -169,6 +169,10 @@ gameplay:
 # 礼物设置
 gift:
   daily_limit: 3  # 每人每天最多领取几份礼物（原版 3）
+# 网页（GitHub Pages 上的游戏页面 + 本插件提供的接口）
+web:
+  allowed_origins: ['https://htyyds1000.github.io']  # 跨域白名单：网页所在的「源」
+  site_url: 'https://htyyds1000.github.io/100bcards-elainabot/'  # 网页地址：/登录 回复的链接 = 它 + #token=
 owner_only_admin: true  # /设置 /导出 等管理指令是否仅机器人主人可用
 ```
 
@@ -186,6 +190,8 @@ owner_only_admin: true  # /设置 /导出 等管理指令是否仅机器人主�
 | `gameplay.base_pack_size` | `0` | 每次 `/抽卡` 连开几张（1/3/5/10） | `0` = 按卡包自带张数；名人包（famous）强制 1 张，不受影响 |
 | `gameplay.market_refresh_hint` | `true` | 市场消息里是否显示「下次刷新 x 分 y 秒」 | 关掉只是少一行文字 |
 | `gift.daily_limit` | `3` | 每人每天最多领几份礼物 | 原版 3；`0` 表示不限 |
+| `web.allowed_origins` | `['https://htyyds1000.github.io']` | 网页托管在别处时的跨域白名单（填**源**，不带路径/斜杠） | 留空 = 只支持同源，一个 CORS 头都不回；见 §8.2 |
+| `web.site_url` | `https://htyyds1000.github.io/100bcards-elainabot/` | **网页地址**：玩家私聊发 `/登录` 时，机器人回复的链接就是 `它 + #token=<令牌>` | 结尾斜杠可有可无（代码会补齐）；换成自己的域名就改这里 |
 | `owner_only_admin` | `true` | `/设置` `/导出` `/导入` 是否仅机器人主人可用 | 判定依据是 `bot.yaml` 的 `owner_ids` |
 
 改完不用重启：配置有 3 秒缓存，`/设置` 里的按钮改完会立刻 `invalidate` 缓存；
@@ -287,7 +293,10 @@ python3 plugins/bcards100/tools/dev_run.py --btn "bc:draw"   # 模拟点按钮
 | 桥接脚本 | `GET /bcards/bridge.js` |
 | 接口地址配置 | `GET /bcards/config.js`（同源留空；托管到 Pages 时填插件 https 域名） |
 
-想把这套网页**单独托管到 GitHub Pages**（跨域 + HTTPS + CORS）见 [§8](#8-把网页部署到-github-pages含-https-与-cors)。
+玩家怎么进网页：**QQ 私聊机器人发 `/登录`**，点它回复的那条带 token 的链接
+（形如 `https://<web.site_url>/#token=…`，30 天有效，一次一条）。直接打开网页是进不去的，
+页面只会提示"回 QQ 私聊发 /登录"。想把这套网页**单独托管到 GitHub Pages**（跨域 + HTTPS + CORS）
+见 [§8](#8-把网页部署到-github-pages含-https-与-cors)。
 
 ---
 
@@ -567,9 +576,31 @@ rm -rf <ElainaBot>/plugins/bcards100     # 连存档一起删
 
 - Pages 的页面是 `https://`。浏览器不允许 https 页面请求 `http://` 接口（混合内容，直接拦掉，
   控制台报 `Mixed Content: … was loaded over HTTPS, but requested an insecure XMLHttpRequest endpoint`）；
-- 跨站 cookie 必须是 `SameSite=None; Secure`，而 `Secure` 只能出现在 https 响应上。
+- 网页链接里的 token 会被带到接口上，走明文 http 等于把它广播给整条链路。
 
 这两条是**浏览器硬限制**，不是插件配置问题——**https 页面 + http 接口永远不可能工作**。
+
+### 8.0 玩家怎么进网页（登录模型）
+
+**不再有「网页上点按钮拿 6 位码」这套流程了**，也没有登录浮层：
+
+1. 玩家在 **QQ 私聊**机器人，发一条 `/登录`（不带参数）；
+2. 机器人回一条链接：`https://<web.site_url>/#token=<TOKEN>`
+   （域名取插件配置 `web.site_url`；用 `#` 而不是 `?`，因为 hash 不参与 Referer、不进服务器访问日志）；
+3. 玩家点开链接 → `bridge.js` 把 hash 里的 token 存进 `localStorage`，**立刻**用
+   `history.replaceState` 把 hash 从地址栏抹掉 → 同步读存档 → 直接进游戏；
+4. 之后的读写都带这个 token：**读** `GET /state?token=…`（简单请求、无预检，所以首屏能用同步
+   XHR 预取）、**写** `POST /state` + `Authorization: Bearer …`。
+
+几条必须知道的口径：
+
+| 口径 | 说明 |
+| --- | --- |
+| 一 token 一会话 | 同一个 QQ 只保留最新一条链接；**再发一次 `/登录`，旧链接立刻失效**（旧页面下一次请求 401，提示"回 QQ 再发一次 /登录"） |
+| 有效期 30 天 + 滚动续期 | 每次使用都会刷新会话的 `last_seen`，30 天不用才回收 |
+| 链接就是凭证 | 别转发给别人：谁拿到链接就能进你的存档。群里发 `/登录` 机器人**不会**给链接，只提示私聊 |
+| 不用 cookie | 网页与接口跨域时不再依赖第三方 cookie（iOS Safari 默认阻止），所以手机上也能用。同源部署（`/bcards/`）仍然兼容 cookie |
+| 直接开网页进不去 | 没有 token 时页面只显示一句静态提示（"回 QQ 私聊发 /登录"），没有任何按钮或交互 |
 
 ### 8.1 插件侧（一）：给接口域名上 HTTPS（nginx + certbot）
 
@@ -625,8 +656,9 @@ sudo certbot renew --dry-run                                   # 确认能自动
 curl -s -o /dev/null -w '%{http_code}\n' https://bot.example.com/bcards/     # 期望 200
 ```
 
-> `proxy_set_header Host $host` 不要省：插件用 `Origin` 的 host 与 `Host` 头比对，
-> 决定 token cookie 用 `SameSite=None; Secure`（跨站）还是 `SameSite=Lax`（同站）。
+> `proxy_set_header Host $host` 不要省：写存档的 `POST /state` 用 `Authorization: Bearer`
+> 头，跨域时浏览器会先发一次 `OPTIONS` 预检，插件用 `Origin` 的 host 与 `Host` 头比对来决定
+> 白名单与 CORS 回包细节。
 
 ### 8.2 插件侧（二）：把 Pages 的源写进白名单
 
@@ -650,7 +682,8 @@ web:
 
 ```bash
 curl -s -X OPTIONS -H 'Origin: https://htyyds1000.github.io' \
-     -H 'Access-Control-Request-Method: POST' -i \
+     -H 'Access-Control-Request-Method: POST' \
+     -H 'Access-Control-Request-Headers: authorization,content-type' -i \
      https://bot.example.com/api/ext/bcards100/state | head -12
 ```
 
@@ -661,7 +694,7 @@ HTTP/1.1 204 No Content
 Access-Control-Allow-Origin: https://htyyds1000.github.io
 Access-Control-Allow-Credentials: true
 Access-Control-Allow-Methods: GET, POST, OPTIONS
-Access-Control-Allow-Headers: Content-Type
+Access-Control-Allow-Headers: Content-Type, Authorization
 Access-Control-Max-Age: 600
 Vary: Origin, Access-Control-Request-Method, Access-Control-Request-Headers
 ```

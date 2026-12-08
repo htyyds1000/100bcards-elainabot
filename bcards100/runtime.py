@@ -40,6 +40,9 @@ DEFAULT_CONFIG = {
     # 网页部署在 GitHub Pages 等外部域名时，把来源写进白名单（精确匹配，不带结尾斜杠）
     'web': {
         'allowed_origins': ['https://htyyds1000.github.io'],
+        # 网页地址：`/登录` 回复的登录链接就是「这个地址 + #token=<令牌>」。
+        # 必须是玩家手机能打开的 **https** 地址，结尾斜杠可有可无（代码会补齐）。
+        'site_url': 'https://htyyds1000.github.io/100bcards-elainabot/',
     },
     'shop': {
         # 卡包售价（金币）：键可以是卡包 key（'cnRare'）也可以是档位（'normal'/'blue'…），
@@ -79,6 +82,17 @@ CONFIG_COMMENTS = {
     'gift': {
         '__desc__': '礼物设置',
         'daily_limit': '每人每天最多领取几份礼物（原版 3）',
+    },
+    'web': {
+        '__desc__': '网页（GitHub Pages 上的游戏页面 + 本插件提供的接口）',
+        'allowed_origins': (
+            '跨域白名单：填网页所在的「源」（协议 + 域名 + 可选端口，不带仓库路径、'
+            '不带结尾斜杠），例如 https://htyyds1000.github.io'
+        ),
+        'site_url': (
+            '网页地址：QQ 里发 /登录 时回复的登录链接 = 这个地址 + #token=<令牌>；'
+            '默认是 GitHub Pages 上那份，写自己的域名也行（结尾斜杠可有可无）'
+        ),
     },
     'shop': {
         '__desc__': '卡包商店（金币；依赖框架 modules/economy，缺模块时商店不可用）',

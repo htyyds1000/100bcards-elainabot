@@ -1,7 +1,7 @@
-"""网页登录会话：一次性登录码 + 单会话 token（纯标准库 sqlite3）。
+"""网页登录会话：链接 token（主路径）+ 一次性登录码（兼容路径），纯标准库 sqlite3。
 
-设计口径（与 ``docs/PLAN_WEB.md`` 一致）
-----------------------------------------
+设计口径（v2：私聊 ``/登录`` 拿链接，链接里带 token）
+---------------------------------------------------
 * **数据只有一份**：本模块与 :mod:`game.store` 共用同一个库文件
   （``runtime.data_path('saves.db')``），只是多出两张表：
 
@@ -10,19 +10,31 @@
       login_codes(code TEXT PK, created_at INTEGER, openid TEXT NULL, claimed INTEGER DEFAULT 0)
       sessions  (token TEXT PK, openid TEXT UNIQUE, created_at INTEGER, last_seen INTEGER)
 
-* 登录是"**会话式**"，不是绑定：网页要码 → 用户在 QQ 里发 ``/登录 <码>`` →
-  网页轮询换 token。没有解绑，也没有退出登录。
+* 登录是"**会话式**"，不是绑定：用户在 QQ 私聊里发 ``/登录`` → 机器人回一条
+  ``https://<网页域名>/#token=<TOKEN>`` → 网页把 token 存进 localStorage
+  （并立刻从地址栏抹掉 hash）→ 之后所有请求都带这个 token。没有解绑，也没有退出登录。
+* **不用 cookie 做跨域会话**（iOS Safari 默认阻止第三方 cookie）：读接口用查询参数
+  ``?token=``（简单请求、无预检，首屏同步 XHR 才能预取），写接口用
+  ``Authorization: Bearer <token>``（异步 fetch/XHR，预检白名单里已放行该头）。
+  **cookie 通道保留**给同源部署，优先级 ``Authorization`` > ``?token=`` > cookie。
 * **同一 openid 只保留一条 session**：签发新 token 时删掉该 openid 的旧 token，
-  旧页面下一次请求就会吃到 401、退回登录浮层（换设备/清缓存只需重新登录一次）。
-* 登录码 5 分钟有效、一次性（``claimed`` 置 1 之后永远换不出 token）。
-* token 从不落日志、不进 URL：只通过 ``httpOnly`` cookie 传递（见 ``handlers/web.py``）。
+  旧链接下一次请求就吃 401（换设备/清缓存只需再私聊发一次 ``/登录``）。
+* token = ``secrets.token_urlsafe(32)``（约 43 个字符），30 天有效且**滚动续期**
+  （每次使用刷新 ``last_seen``，见 :data:`TOUCH_INTERVAL`）。
+* token **绝不进日志**；它只出现在用户手里的那条链接的 hash 片段里
+  （hash 不参与 Referer、不落服务端访问日志），这是确认过的取舍。
+* 原 6 位登录码流程（``new_code/confirm/claim/peek``）**保留**但不再是主路径，
+  仅供"网页发起式登录"的兼容场景。
 
 对外 API（handler 只应该用这些）::
 
-    new_code() -> (code, ttl_seconds)   网页点"获取登录码"
-    confirm(code, openid) -> bool       QQ 侧 /登录 <码>
-    claim(code) -> token | None         网页轮询，拿到 token（只能拿一次）
-    resolve(token) -> openid | None     每次请求校验 + 滚动续期 last_seen
+    issue_for(openid) -> token           QQ 私聊 /登录 主路径：直接签发（旧 token 立刻作废）
+    resolve(token) -> openid | None      每次请求校验 + 滚动续期 last_seen
+    token_from_request(request) -> (token, source)  按优先级取请求里的 token
+    resolve_request(request) -> openid | None       上面两步合起来（三通道认证）
+    new_code() -> (code, ttl_seconds)   兼容：网页点"获取登录码"
+    confirm(code, openid) -> bool       兼容：QQ 侧 /登录 <码>
+    claim(code) -> token | None         兼容：网页轮询换 token（只能拿一次）
     revoke(openid) -> int               吊销某人的会话（签发新 token 时自动做）
     purge_expired() -> dict             清理过期码与长期不用的会话
     close()                             插件卸载 / 测试收尾
@@ -44,12 +56,15 @@ CODE_TTL = 300
 CODE_LENGTH = 6
 #: 登录码字符集：去掉容易看错的 0 / O / 1 / I
 CODE_ALPHABET = '23456789ABCDEFGHJKLMNPQRSTUVWXYZ'
-#: token 随机字节数（urlsafe base64 之后约 43 个字符）
+#: token 随机字节数：``secrets.token_urlsafe(32)`` → 约 43 个字符
 TOKEN_BYTES = 32
-#: 会话空闲多久算过期（秒）：30 天，与 cookie 的 Max-Age 对齐
+#: 会话空闲多久算过期（秒）：30 天；每次使用都会滚动续期（见 :func:`resolve`）
 SESSION_IDLE_SECONDS = 30 * 24 * 3600
-#: 承载 token 的 cookie 名（``handlers/web.py`` 与 bridge 都用这一个名字）
+#: 承载 token 的名字：**cookie 名 + localStorage 键**都用它
+#: （``handlers/web.py`` 读 cookie，``assets/web/bridge.js`` 存 localStorage）
 TOKEN_COOKIE = 'bcards_token'
+#: 链接片段 / 查询参数里传 token 的参数名（``/#token=…``、``?token=…``）
+TOKEN_PARAM = 'token'
 #: last_seen 的最小刷新间隔（秒）：避免每个请求都写一次库
 TOUCH_INTERVAL = 30
 
@@ -149,7 +164,40 @@ def _drop_code(conn: sqlite3.Connection, code: str) -> None:
 
 
 # ---------------------------------------------------------------------------
-# 对外 API
+# 对外 API：主路径 —— 私聊 /登录 直接签发 token（链接里带 token）
+# ---------------------------------------------------------------------------
+
+
+def issue_for(openid) -> str:
+    """给 ``openid`` 直接签发一条会话 token，返回 token 本身。
+
+    这是**主路径**：用户私聊机器人发 ``/登录``，机器人把 token 拼进链接回给用户。
+
+    * 同一 openid 的旧 token 在同一个事务里删掉 —— 一次只有最新那条链接有效
+      （``sessions.openid`` 是 UNIQUE，物理上也只可能有一条）；
+    * 顺带清理过期的码与长期不用的会话，避免表长草。
+
+    身份为空时抛 :class:`ValueError`（handler 会转成友好提示，不签发匿名会话）。
+    """
+    key = str(openid or '').strip()
+    if not key:
+        raise ValueError('缺少身份，无法签发登录链接')
+    with _lock:
+        conn = _db()
+        purge_expired_locked()
+        token = _new_token(conn)
+        now = _now()
+        conn.execute('DELETE FROM sessions WHERE openid=?', (key,))  # 单会话：旧链接立刻失效
+        conn.execute(
+            'INSERT INTO sessions(token, openid, created_at, last_seen) VALUES(?, ?, ?, ?)',
+            (token, key, now, now),
+        )
+        conn.commit()
+        return token
+
+
+# ---------------------------------------------------------------------------
+# 对外 API：兼容路径 —— 网页发起式登录码（6 位码）
 # ---------------------------------------------------------------------------
 
 
@@ -269,6 +317,75 @@ def resolve(token) -> str | None:
             conn.execute('UPDATE sessions SET last_seen=? WHERE token=?', (now, value))
             conn.commit()
         return openid or None
+
+
+# ---------------------------------------------------------------------------
+# 对外 API：三通道认证（Authorization 头 / ?token= 查询参数 / cookie）
+# ---------------------------------------------------------------------------
+
+#: 请求里的 token 来源标签（``resolve_request`` 只用来写日志/排错，不参与鉴权判断）
+SOURCE_HEADER = 'header'
+SOURCE_QUERY = 'query'
+SOURCE_COOKIE = 'cookie'
+
+
+def _header_token(request) -> str:
+    """``Authorization: Bearer <token>`` 里的 token；不是 Bearer 就是空串。"""
+    try:
+        raw = str((getattr(request, 'headers', None) or {}).get('Authorization') or '').strip()
+    except Exception:
+        return ''
+    if not raw:
+        return ''
+    parts = raw.split(None, 1)
+    if len(parts) == 2 and parts[0].lower() == 'bearer':
+        return parts[1].strip()
+    return ''
+
+
+def _query_token(request) -> str:
+    """``?token=<token>`` 里的 token（简单请求，跨域不触发预检，首屏同步 XHR 靠它）。"""
+    try:
+        return str((getattr(request, 'query', None) or {}).get(TOKEN_PARAM) or '').strip()
+    except Exception:
+        return ''
+
+
+def _cookie_token(request) -> str:
+    """同源部署的兼容通道：``httpOnly`` cookie ``bcards_token``。"""
+    try:
+        return str((getattr(request, 'cookies', None) or {}).get(TOKEN_COOKIE) or '').strip()
+    except Exception:
+        return ''
+
+
+def token_from_request(request) -> tuple[str, str]:
+    """按优先级从请求里取 token：``Authorization`` > ``?token=`` > cookie。
+
+    返回 ``(token, 来源)``；都没有时返回 ``('', '')``。
+
+    只要带了 ``Authorization: Bearer``，就**只认它**（即使它失效也不再退回
+    cookie/查询参数）：客户端明确选择了这个凭证，混着用只会让"到底是谁在登录"
+    变得不可推理。
+    """
+    header = _header_token(request)
+    if header:
+        return header, SOURCE_HEADER
+    query = _query_token(request)
+    if query:
+        return query, SOURCE_QUERY
+    cookie = _cookie_token(request)
+    if cookie:
+        return cookie, SOURCE_COOKIE
+    return '', ''
+
+
+def resolve_request(request) -> str | None:
+    """三通道认证：解析请求里的 token 并返回 openid（失效/缺凭证 → ``None``）。"""
+    token, _source = token_from_request(request)
+    if not token:
+        return None
+    return resolve(token)
 
 
 def peek(code) -> str:

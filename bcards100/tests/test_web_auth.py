@@ -1,5 +1,9 @@
 """网页登录 + 存档托管 + `/bcards/` 注入的端到端测试（aiohttp 测试客户端）。
 
+登录方式（v2）：玩家 QQ 私聊机器人发 ``/登录`` → 机器人回带 token 的链接
+``https://<网页地址>/#token=<TOKEN>`` → 网页用 ``?token=`` 读、``Authorization: Bearer`` 写。
+老的 6 位登录码流程作为兼容路径仍然有覆盖。
+
 真实部署里 ``/api/ext/**`` 由面板的 ``handle_ext_route`` 分发；这里为了不依赖面板
 登录态，直接把插件注册的处理函数挂到一个最小 aiohttp 应用上，验证的是
 "route handler + auth/webstate/store"这条链路本身。
@@ -460,7 +464,7 @@ def test_site_page_hides_about_and_data_entries(data_dir, tmp_path, monkeypatch)
 
 
 def test_bridge_js_served(data_dir):
-    """/bcards/bridge.js 能取到，且用原版存档键、只调本插件的接口。"""
+    """/bcards/bridge.js 能取到：token 从 hash 读、存 localStorage、用 ?token= / Bearer。"""
     async def flow():
         plugin = _plugin()
         async with TestClient(TestServer(_app(plugin))) as client:
@@ -472,12 +476,24 @@ def test_bridge_js_served(data_dir):
             # 接口前缀由 config.js 里的 window.BCARDS_API_BASE 决定（同源留空 → 相对路径）
             assert "window.BCARDS_API_BASE" in script
             assert "var API = API_BASE + '/api/ext/bcards100'" in script
-            for endpoint in ("'/state'", "'/login/new'", "'/login/poll'"):
-                assert endpoint in script
-            # 不引第三方库；token 不进 localStorage（只走 httpOnly cookie）
+            assert "'/state'" in script
+            # 新流程的关键动作一个都不能少
+            assert "'#token='" in script                     # 从 hash 里读链接带的 token
+            assert 'bcards_token' in script                  # 存 localStorage（不再靠 cookie）
+            assert 'replaceState' in script                  # 读到就抹掉 hash
+            assert "'?token='" in script                     # 读接口用查询参数（简单请求）
+            assert "Bearer ' + token" in script or "'Bearer '" in script   # 写接口用请求头
+            # 无浮层：登录浮层 / 6 位码轮询 / 看门狗全部删掉
+            assert 'login/new' not in script
+            assert 'login/poll' not in script
+            assert '__bcards_login_layer' not in script
+            assert 'startLoginWatchdog' not in script
+            assert '获取登录码' not in script
+            # 用户要求的行数预算
+            assert len([line for line in script.splitlines() if line.strip()]) <= 250
+            # 不引第三方库
             assert '<script src="http' not in script
             assert 'require(' not in script
-            assert 'bcards_token' not in script
 
     _run(flow())
 
@@ -589,10 +605,15 @@ def test_config_js_served(data_dir):
     _run(flow())
 
 
-def test_no_cors_headers_without_whitelist(data_dir):
-    """不配 web.allowed_origins（默认空）：一个 CORS 头都不回，行为与以前一致。"""
+def test_no_cors_headers_without_whitelist(data_dir, monkeypatch):
+    """白名单为空：一个 CORS 头都不回，行为与同源部署一致。
+
+    注意：``runtime.DEFAULT_CONFIG`` 现在默认就放行了 Pages 的源，所以这里显式清空白名单，
+    验的是"白名单机制本身"（空 = 只支持同源）。
+    """
     async def flow():
         plugin = _plugin()
+        _allow_origins(monkeypatch, plugin, [])
         async with TestClient(TestServer(_app(plugin))) as client:
             response = await client.options(
                 plugin.STATE_PATH,
@@ -632,6 +653,7 @@ def test_preflight_ok_for_whitelisted_origin(data_dir, monkeypatch):
                 assert headers['Access-Control-Allow-Credentials'] == 'true'
                 assert 'POST' in headers['Access-Control-Allow-Methods']
                 assert 'Content-Type' in headers['Access-Control-Allow-Headers']
+                assert 'Authorization' in headers['Access-Control-Allow-Headers']   # 写接口带 Bearer
                 assert 'Origin' in headers['Vary']
                 assert await response.text() == ''
 
@@ -702,3 +724,254 @@ def test_cross_site_cookie_is_same_site_none_secure(data_dir, monkeypatch):
             assert 'Secure' not in cookie
 
     _run(flow())
+
+
+# ---------------------------------------------------------------------------
+# P5：token 认证（新主路径）—— ?token= 读 / Authorization: Bearer 写 / 一 token 一会话
+# ---------------------------------------------------------------------------
+
+
+def _issue(openid='openid-test-user') -> str:
+    """直接签发一条 token（等价于玩家在 QQ 私聊里发了一次 /登录）。"""
+    return _auth().issue_for(openid)
+
+
+class _FakeRequest:
+    """只提供 ``headers`` / ``query`` / ``cookies`` 的请求替身（验 resolve_request）。"""
+
+    def __init__(self, headers=None, query=None, cookies=None):
+        self.headers = headers or {}
+        self.query = query or {}
+        self.cookies = cookies or {}
+
+
+def test_state_get_with_query_token(data_dir):
+    """读接口：``GET /state?token=…`` 通（简单请求，跨域无预检，首屏同步 XHR 靠它）。"""
+    async def flow():
+        plugin = _plugin()
+        token = _issue()
+        async with TestClient(TestServer(_app(plugin)),
+                              cookie_jar=aiohttp.DummyCookieJar()) as client:
+            response = await client.get(f'{plugin.STATE_PATH}?token={token}')
+            assert response.status == 200
+            body = await response.json()
+            assert body['ok'] is True
+            assert isinstance(body['save'], dict) and 'keys' in body['save']
+            assert body['revision'] == 0
+
+            # 坏 token → 401（结构化中文错误，不是 500，也不给匿名存档）
+            response = await client.get(f'{plugin.STATE_PATH}?token=not-a-token')
+            assert response.status == 401
+            body = await response.json()
+            assert body['ok'] is False and 'save' not in body
+            assert '登录' in body['error']
+
+    _run(flow())
+
+
+def test_state_post_with_bearer_token(data_dir):
+    """写接口：``Authorization: Bearer`` 写成功；旧 revision 仍然 409；无凭证 401。"""
+    async def flow():
+        plugin = _plugin()
+        token = _issue()
+        headers = {'Authorization': f'Bearer {token}'}
+        async with TestClient(TestServer(_app(plugin)),
+                              cookie_jar=aiohttp.DummyCookieJar()) as client:
+            state = await (await client.get(f'{plugin.STATE_PATH}?token={token}')).json()
+            save = {**state['save'], 'draws': 7}
+            response = await client.post(plugin.STATE_PATH,
+                                         json={'save': save, 'revision': state['revision']},
+                                         headers=headers)
+            assert response.status == 200
+            assert (await response.json())['revision'] == state['revision'] + 1
+
+            # 乐观锁没被 token 通道绕过：拿旧 revision 再写 → 409 + 最新存档
+            response = await client.post(plugin.STATE_PATH,
+                                         json={'save': save, 'revision': state['revision']},
+                                         headers=headers)
+            assert response.status == 409
+            body = await response.json()
+            assert body['save']['draws'] == 7
+
+            # 服务端"两种情况都要认"：写接口带 ?token= 也放行（网页端仍按规范用 Bearer 头）
+            response = await client.post(f'{plugin.STATE_PATH}?token={token}',
+                                         json={'save': save, 'revision': body['revision']})
+            assert response.status == 200
+
+            # 什么凭证都没有 → 401
+            response = await client.post(plugin.STATE_PATH, json={'save': save, 'revision': 1})
+            assert response.status == 401
+            assert (await response.json())['ok'] is False
+
+    _run(flow())
+
+
+def test_issue_for_is_single_session(data_dir):
+    """``issue_for``：一 token 一会话，再签发旧链接立刻失效；空身份不签发。"""
+    auth = _auth()
+    first = auth.issue_for('openid-test-user')
+    assert len(first) >= 32                     # token_urlsafe(32) ≈ 43 个字符
+    assert auth.resolve(first) == 'openid-test-user'
+
+    second = auth.issue_for('openid-test-user')
+    assert second != first
+    assert auth.resolve(first) is None          # 旧链接失效（/登录 一次一条）
+    assert auth.resolve(second) == 'openid-test-user'
+
+    # 别人不受影响（同一 openid 才单会话）
+    other = auth.issue_for('openid-other')
+    assert auth.resolve(other) == 'openid-other'
+    assert auth.resolve(second) == 'openid-test-user'
+
+    with pytest.raises(ValueError):
+        auth.issue_for('')
+
+
+def test_resolve_request_three_sources(data_dir):
+    """三通道认证：Authorization > ?token= > cookie（非 Bearer 的头不认，退回后面的通道）。"""
+    auth = _auth()
+    token = auth.issue_for('openid-test-user')
+    assert auth.resolve_request(_FakeRequest(
+        headers={'Authorization': f'Bearer {token}'})) == 'openid-test-user'
+    assert auth.token_from_request(_FakeRequest(headers={'Authorization': f'Bearer {token}'})) \
+        == (token, auth.SOURCE_HEADER)
+    assert auth.resolve_request(_FakeRequest(query={'token': token})) == 'openid-test-user'
+    assert auth.token_from_request(_FakeRequest(query={'token': token})) == (token, auth.SOURCE_QUERY)
+    assert auth.resolve_request(_FakeRequest(
+        cookies={auth.TOKEN_COOKIE: token})) == 'openid-test-user'
+    # 没有凭证 / 全是坏凭证
+    assert auth.resolve_request(_FakeRequest()) is None
+    assert auth.resolve_request(_FakeRequest(query={'token': 'bad'})) is None
+    # 非 Bearer 的 Authorization 头会被忽略，继续看查询参数
+    assert auth.resolve_request(_FakeRequest(
+        headers={'Authorization': 'Basic xxx'}, query={'token': token})) == 'openid-test-user'
+    # 带了 Bearer 就只认它（失效也不退回 cookie，避免"到底谁在登录"说不清）
+    assert auth.resolve_request(_FakeRequest(
+        headers={'Authorization': 'Bearer bad'},
+        cookies={auth.TOKEN_COOKIE: token})) is None
+
+
+def test_token_priority_over_query_and_cookie(data_dir):
+    """请求级的优先级：坏 ?token= 会盖掉好 cookie；好 Bearer 会盖掉坏 ?token=。"""
+    async def flow():
+        plugin = _plugin()
+        token = _issue()
+        async with TestClient(TestServer(_app(plugin)),
+                              cookie_jar=aiohttp.DummyCookieJar()) as client:
+            # 只有 cookie：同源部署的兼容通道照旧可用
+            assert (await client.get(plugin.STATE_PATH,
+                                     headers=_token_cookie(token))).status == 200
+            # ?token= 优先于 cookie
+            assert (await client.get(f'{plugin.STATE_PATH}?token=bad',
+                                     headers=_token_cookie(token))).status == 401
+            # Authorization 优先于 ?token=
+            assert (await client.get(
+                f'{plugin.STATE_PATH}?token={token}',
+                headers={'Authorization': 'Bearer bad'})).status == 401
+            # 正确的 Bearer 压过坏的查询参数
+            assert (await client.get(
+                f'{plugin.STATE_PATH}?token=bad',
+                headers={'Authorization': f'Bearer {token}'})).status == 200
+
+    _run(flow())
+
+
+# ---------------------------------------------------------------------------
+# P6：QQ 侧 /登录 —— 私聊回链接 / 群里拒发 / 6 位码兼容
+# ---------------------------------------------------------------------------
+
+
+#: 与 handlers/login.py 里 @handler 的模式保持一致
+LOGIN_PATTERN = r'^/?(?:登录|登入|login)\s*([0-9A-Za-z]{4,12})?$'
+
+
+def _login_module():
+    import importlib
+
+    return importlib.import_module('plugins.bcards100.handlers.login')
+
+
+class _FakeEvent:
+    """最小事件对象：/登录 只用 user_openid / is_group / group_id / reply。"""
+
+    def __init__(self, uid='openid-test-user', group=False):
+        self.user_openid = uid
+        self.user_id = uid
+        self.is_group = group
+        self.is_channel = False
+        self.group_id = 'dev-group' if group else None
+        self.replies = []
+
+    async def reply(self, content=None, buttons=None, **kwargs):
+        self.replies.append(content or '')
+        return {'id': 'fake'}
+
+
+def _say(text, **kwargs) -> str:
+    """跑一遍 /登录，返回最后一条回复文本。"""
+    import re
+
+    event = _FakeEvent(**kwargs)
+    match = re.match(LOGIN_PATTERN, text, re.DOTALL)
+    _run(_login_module().cmd_login(event, match))
+    return event.replies[-1] if event.replies else ''
+
+
+def test_login_command_replies_token_link_in_private_chat(data_dir):
+    """私聊发 ``/登录``：回复里带 ``#token=`` 的链接，token 能直接解析出 openid。"""
+    text = _say('/登录')
+    assert text.startswith('🔑 网页登录链接')
+    assert '30 天' in text and '作废旧链接' in text
+    assert 'https://htyyds1000.github.io/100bcards-elainabot/#token=' in text   # 默认 web.site_url
+    token = text.split('#token=', 1)[1].strip()
+    assert _auth().resolve(token) == 'openid-test-user'
+
+    # 再发一次：旧链接立刻作废（一次一条）
+    second = _say('/登录')
+    new_token = second.split('#token=', 1)[1].strip()
+    assert new_token != token
+    assert _auth().resolve(token) is None
+    assert _auth().resolve(new_token) == 'openid-test-user'
+
+
+def test_login_command_refuses_in_group(data_dir):
+    """群里发 /登录：不签发链接（链接里带凭证，不能在大庭广众下发）。"""
+    text = _say('/登录', group=True)
+    assert '#token=' not in text
+    assert '私聊' in text
+
+
+def test_login_command_keeps_six_digit_code_compat(data_dir):
+    """``/登录 <6 位码>`` 仍是网页发起式登录的兼容路径。"""
+    auth = _auth()
+    code, _ttl = auth.new_code()
+    assert _say(f'/登录 {code}').startswith('网页已登录')
+    token = auth.claim(code)          # 网页轮询拿 token（旧接口仍然能用）
+    assert token and auth.resolve(token) == 'openid-test-user'
+    assert '无效' in _say('/登录 ZZZZZZ')   # 不存在的码给失败文案
+
+
+def test_login_link_follows_site_url_config(data_dir, monkeypatch):
+    """网页域名读 ``web.site_url``（结尾斜杠可有可无），没配时退回默认值。"""
+    login = _login_module()
+    monkeypatch.setattr(login.runtime, 'config_get',
+                        lambda path, default=None: 'https://example.com/game'
+                        if path == 'web.site_url' else default)
+    assert login.site_url() == 'https://example.com/game/'
+    assert login.login_link('abc') == 'https://example.com/game/#token=abc'
+
+    monkeypatch.setattr(login.runtime, 'config_get', lambda path, default=None: '')
+    assert login.site_url() == login.DEFAULT_SITE_URL
+    assert login.login_link('abc', base='https://x.example/') == 'https://x.example/#token=abc'
+
+
+def test_default_config_has_web_site_url(data_dir):
+    """``runtime.DEFAULT_CONFIG`` 里有带中文注释的 ``web.site_url``。"""
+    import importlib
+
+    runtime = importlib.import_module('plugins.bcards100.runtime')
+    site = runtime.DEFAULT_CONFIG['web']['site_url']
+    assert site.startswith('https://') and site.endswith('/')
+    assert runtime.config_get('web.site_url') == site
+    assert 'web' in runtime.CONFIG_COMMENTS
+    assert 'site_url' in runtime.CONFIG_COMMENTS['web']
