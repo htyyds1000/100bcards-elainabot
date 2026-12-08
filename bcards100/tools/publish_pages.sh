@@ -1,0 +1,29 @@
+#!/usr/bin/env bash
+# 把网页（原版页面 + 内联 bridge）发布到 gh-pages 分支。
+# 用法：./tools/publish_pages.sh [原版 index.html 路径]
+set -euo pipefail
+PLUGIN_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+REPO_URL="${REPO_URL:-git@github.com:htyyds1000/100bcards-elainabot.git}"
+API_BASE="${API_BASE:-https://bot.521ht.top}"
+SRC="${1:-}"
+TMP="$(mktemp -d)"
+
+if [ -n "$SRC" ]; then
+  python3 "$PLUGIN_DIR/tools/build_site.py" "$SRC"
+fi
+
+cd "$TMP"
+git init -q -b gh-pages
+cp "$PLUGIN_DIR/assets/web/index.html" "$PLUGIN_DIR/assets/web/bridge.js" .
+cat > config.js <<JS
+/** 插件接口地址（HTTPS，不带结尾斜杠）。同源部署时留空字符串。 */
+window.BCARDS_API_BASE = '${API_BASE}';
+JS
+touch .nojekyll
+git add -A
+git -c user.name="bcards" -c user.email="noreply@example.com" commit -q -m "publish pages $(date +%Y-%m-%d\ %H:%M)"
+git remote add origin "$REPO_URL"
+git push -f origin gh-pages
+echo "已发布到 gh-pages（接口地址：${API_BASE}）"
+echo "站点：https://<用户名>.github.io/<仓库名>/"
+rm -rf "$TMP"

@@ -37,6 +37,10 @@ DEFAULT_CONFIG = {
     'gift': {
         'daily_limit': 3,
     },
+    # 网页部署在 GitHub Pages 等外部域名时，把来源写进白名单（精确匹配，不带结尾斜杠）
+    'web': {
+        'allowed_origins': ['https://htyyds1000.github.io'],
+    },
     'shop': {
         # 卡包售价（金币）：键可以是卡包 key（'cnRare'）也可以是档位（'normal'/'blue'…），
         # 没配置的卡包按档位默认价兜底（见 game/shop.DEFAULT_PRICES）
