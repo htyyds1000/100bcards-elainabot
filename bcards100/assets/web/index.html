@@ -1324,6 +1324,86 @@ html.tab-layout #frame>main>section:not(#homeView){flex-shrink:0;padding-top:12p
   // 只用 CSS + 把节点挪进隐藏容器（等价 remove()，但节点还留在文档里，原版启动时
   // paintAboutButton()/paintDataButton() 仍 getElementById 得到它，不会抛错带崩整页）。
   function dropBootHint() { var n = document.getElementById('bcards-boot-hint'); if (n && n.parentNode) n.parentNode.removeChild(n); }   // 合成页面的纯 HTML 提示条
+
+
+  // ---- 手机适配：底部 4 个入口（主页/图鉴/奖杯/市场）在窄屏上被挤掉 ----
+  // 原版 .shared-dock > .home-entries 是等宽 flex；窄屏 + 我们的隐藏规则叠加后
+  // 会溢出被裁掉。这里强制：不换行 + 允许横向滚动 + 收紧间距，保证 4 个入口都点得到。
+  var FIT_CSS =
+    '@media (max-width: 560px) {' +
+    '  #sharedDock .home-entries{display:flex!important;flex-wrap:nowrap!important;' +
+    '    gap:0!important;overflow-x:auto!important;overflow-y:hidden!important;' +
+    '    -webkit-overflow-scrolling:touch;scrollbar-width:none}' +
+    '  #sharedDock .home-entries::-webkit-scrollbar{display:none}' +
+    '  #sharedDock .entry{flex:1 1 0!important;min-width:0!important;padding:6px 2px!important}' +
+    '  #sharedDock .entry span:not(.entry-icon){font-size:11px!important;line-height:1.2!important}' +
+    '  #sharedDock .entry-icon{width:20px!important;height:20px!important}' +
+    '  #sharedDock{padding-left:4px!important;padding-right:4px!important}' +
+    '}';
+  function injectFitStyle() {
+    if (document.getElementById('bcards-fit-style')) return;
+    try {
+      var n = document.createElement('style');
+      n.id = 'bcards-fit-style';
+      n.appendChild(document.createTextNode(FIT_CSS));
+      (document.head || document.documentElement).appendChild(n);
+    } catch (e) { /* 忽略 */ }
+  }
+
+
+
+  // ---- 手机端自绘底部导航（不再和原版布局较劲）-----------------------
+  // 原版 .home-entries 在窄屏会被裁掉第 4 个（市场）。这里在 <=560px 时
+  // 隐藏原版导航条，用我们自己的 4 个小按钮代替，点击时转发 .click() 给原版按钮，
+  // 行为完全一致（切页面、播放动画都由原版处理）。
+  var DOCK_ITEMS = [
+    ['homeButton', '主页', '🏠'],
+    ['binderButton', '图鉴', '📖'],
+    ['trophyButton', '奖杯', '🏆'],
+    ['marketButton', '市场', '🏪']
+  ];
+  function injectMobileDock() {
+    if (document.getElementById('bcards-dock-style')) return;
+    try {
+      var css = document.createElement('style');
+      css.id = 'bcards-dock-style';
+      css.appendChild(document.createTextNode(
+        '@media (max-width:560px){' +
+        '  #sharedDock .home-entries{visibility:hidden!important;height:0!important;overflow:hidden!important}' +
+        '  #bcards-dock{display:flex!important}' +
+        '}' +
+        '#bcards-dock{display:none;position:fixed;left:0;right:0;bottom:0;z-index:2147482000;' +
+        '  background:#15121f;border-top:1px solid #2b2740;' +
+        '  padding:4px 2px calc(4px + env(safe-area-inset-bottom));' +
+        '  justify-content:space-around;align-items:center}' +
+        '#bcards-dock button{flex:1 1 0;min-width:0;display:flex;flex-direction:column;' +
+        '  align-items:center;gap:1px;background:none;border:0;color:#a9a3c2;' +
+        '  font:10px/1.1 -apple-system,system-ui,sans-serif;padding:2px}' +
+        '#bcards-dock button.on{color:#fff}' +
+        '#bcards-dock i{font-style:normal;font-size:15px;line-height:1}'));
+      (document.head || document.documentElement).appendChild(css);
+
+      if (document.getElementById('bcards-dock')) return;
+      var bar = document.createElement('div');
+      bar.id = 'bcards-dock';
+      DOCK_ITEMS.forEach(function (item, index) {
+        var b = document.createElement('button');
+        b.type = 'button';
+        b.setAttribute('data-target', item[0]);
+        b.innerHTML = '<i>' + item[2] + '</i><span>' + item[1] + '</span>';
+        if (index === 0) b.className = 'on';
+        b.addEventListener('click', function () {
+          var target = document.getElementById(item[0]);
+          if (target && typeof target.click === 'function') target.click();
+          Array.prototype.forEach.call(bar.children, function (c) { c.className = ''; });
+          b.className = 'on';
+        });
+        bar.appendChild(b);
+      });
+      (document.body || document.documentElement).appendChild(bar);
+    } catch (e) { /* 忽略 */ }
+  }
+
   function injectHideStyle() {   // 首帧就用 CSS 把入口藏掉，别让它闪一下
     if (document.getElementById(HIDE_ID)) return;
     try { var n = document.createElement('style'); n.id = HIDE_ID; n.appendChild(document.createTextNode(HIDE_CSS)); (document.head || document.documentElement).appendChild(n); } catch (e) { /* 忽略 */ }
@@ -1338,8 +1418,8 @@ html.tab-layout #frame>main>section:not(#homeView){flex-shrink:0;padding-top:12p
       if (park && node.parentNode !== park) { try { park.appendChild(node); } catch (e2) { /* 忽略 */ } } });
   }
   function hideNativeEntries() {
-    injectHideStyle(); parkEntries();   // 原版启动期会重绘 dock：隔几拍再兜几次
-    [0, 300, 1000, 2500].forEach(function (ms) { setTimeout(function () { injectHideStyle(); parkEntries(); dropBootHint(); }, ms); });
+    injectFitStyle(); injectHideStyle(); injectMobileDock(); parkEntries();   // 原版启动期会重绘 dock：隔几拍再兜几次
+    [0, 300, 1000, 2500].forEach(function (ms) { setTimeout(function () { injectFitStyle(); injectHideStyle(); injectMobileDock(); parkEntries(); dropBootHint(); }, ms); });
   }
   // ---- 纯静态提示层（无按钮无轮询）：整页 visibility:hidden 挡住原版交互，
   // 提示层自己 visibility:visible !important；opacity 会沿祖先链相乘，所以祖先一律复位成 1。----
@@ -1480,7 +1560,7 @@ html.tab-layout #frame>main>section:not(#homeView){flex-shrink:0;padding-top:12p
     return showHint('服务器开小差了', '接口返回 HTTP ' + result.status + '，稍后再点一次链接试试。', configHint());
   }
   // 诊断信息（不含 token）
-  window.__bcardsBridge = { version: '2.0.0-token', api: API, site: SITE_URL, flush: flush, hideEntries: hideNativeEntries,
+  window.__bcardsBridge = { version: '2.2.0-mobile-dock', api: API, site: SITE_URL, flush: flush, hideEntries: hideNativeEntries,
     state: function () { return { authorized: authorized, revision: revision, hasToken: !!token, pending: pending !== null }; } };
   try { boot(); } catch (error) {   // 桥接脚本自己出问题也不能把原版网页变砖
     try { showHint('网页启动失败', '请把这张截图发给管理员，也可以回 QQ 再发一次 /登录 换条新链接。', configHint()); } catch (e2) { /* 忽略 */ }
@@ -1490,7 +1570,7 @@ html.tab-layout #frame>main>section:not(#homeView){flex-shrink:0;padding-top:12p
 
 </script>
 </head>
-<body><div id="bcards-boot-hint" style="position:fixed;left:0;right:0;bottom:0;z-index:2147483000;background:#1b1b2b;color:#ecebf5;font:13px/1.6 -apple-system,system-ui,sans-serif;padding:12px 14px">正在读取存档…若一直停在这里：请回 QQ 私聊机器人发一条 /登录，点它回复的那条链接进来（直接打开网页是进不去的）。</div>
+<body><div id="bcards-boot-hint" style="position:fixed;left:8px;right:8px;top:8px;z-index:2147482000;pointer-events:none;background:rgba(27,27,43,.92);color:#ecebf5;font:12px/1.5 -apple-system,system-ui,sans-serif;padding:8px 10px;border-radius:8px">正在读取存档…若一直停在这里：请回 QQ 私聊机器人发一条 /登录，点它回复的那条链接进来（直接打开网页是进不去的）。</div>
 <canvas id="sky" aria-hidden="true"></canvas>
 <div class="dim" id="dim" aria-hidden="true"></div>
 <div class="ur-rays" id="rays" aria-hidden="true"><i></i></div>

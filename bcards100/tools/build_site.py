@@ -31,9 +31,9 @@ def _insert_before_head(html: str, block: str) -> str:
     """把 block 插到 ``</head>`` 之前；没有 head 时退到 ``</body>``，再没有就放最前面。"""
     # 纯 HTML 的"正在连接"提示：内联脚本万一整段没跑起来，用户也能看到文字而不是一片黑。
     # 正常情况下 bridge.js 会在 body 解析出来后把它摘掉（见 dropBootHint）。
-    hint = ('<div id="bcards-boot-hint" style="position:fixed;left:0;right:0;bottom:0;'
-            'z-index:2147483000;background:#1b1b2b;color:#ecebf5;'
-            'font:13px/1.6 -apple-system,system-ui,sans-serif;padding:12px 14px">'
+    hint = ('<div id="bcards-boot-hint" style="position:fixed;left:8px;right:8px;top:8px;'
+            'z-index:2147482000;pointer-events:none;background:rgba(27,27,43,.92);color:#ecebf5;'
+            'font:12px/1.5 -apple-system,system-ui,sans-serif;padding:8px 10px;border-radius:8px">'
             '正在读取存档…若一直停在这里：请回 QQ 私聊机器人发一条 /登录，'
             '点它回复的那条链接进来（直接打开网页是进不去的）。</div>')
     body_index = html.lower().find('<body')
