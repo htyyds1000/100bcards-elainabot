@@ -37,6 +37,21 @@ DEFAULT_CONFIG = {
     'gift': {
         'daily_limit': 3,
     },
+    'shop': {
+        # 卡包售价（金币）：键可以是卡包 key（'cnRare'）也可以是档位（'normal'/'blue'…），
+        # 没配置的卡包按档位默认价兜底（见 game/shop.DEFAULT_PRICES）
+        'prices': {},
+    },
+    'auction': {
+        # 拍卖时长（小时，1~168）：默认 24 小时（86400 秒）
+        'hours': 24,
+        # 每次加价的最小幅度（金币）
+        'min_step': 1,
+        # 成交税，0.05 表示抽 5%（默认不收税）
+        'fee_rate': 0.0,
+        # 后台结算任务的扫描间隔（秒）
+        'interval': 60,
+    },
     'owner_only_admin': True,
 }
 
@@ -60,6 +75,22 @@ CONFIG_COMMENTS = {
     'gift': {
         '__desc__': '礼物设置',
         'daily_limit': '每人每天最多领取几份礼物（原版 3）',
+    },
+    'shop': {
+        '__desc__': '卡包商店（金币；依赖框架 modules/economy，缺模块时商店不可用）',
+        'prices': (
+            '卡包售价（金币）：键写卡包 key（如 cnRare）或档位（normal/blue/purple/gold/'
+            'mega/superRare/past/namesake）；没写的按档位默认价（基础包 10、'
+            '国家/时代/主题 40、稀有 120、高级 400、超大稀有 800、超稀有 400、'
+            '黄金/名人 1200、前世/同名 60）'
+        ),
+    },
+    'auction': {
+        '__desc__': '拍卖行（金币；依赖框架 modules/economy，缺模块时拍卖不可用）',
+        'hours': '拍卖时长（小时，1~168，默认 24 小时 = 86400 秒）',
+        'min_step': '每次加价的最小幅度（金币，默认 1）',
+        'fee_rate': '成交税，0.05 表示抽 5%（默认 0 不收税）',
+        'interval': '后台结算任务的扫描间隔（秒，默认 60）',
     },
     'owner_only_admin': '/设置 /导出 等管理指令是否仅机器人主人可用',
 }
@@ -214,6 +245,9 @@ def _render_yaml_lines(lines, data, comments, indent=0):
                 lines.append(f'{prefix}# {comment}')
             elif isinstance(sub, dict) and sub.get('__desc__'):
                 lines.append(f'{prefix}# {sub["__desc__"]}')
+            if not value:  # 空表写成 `{}`，否则 YAML 读回来是 None（例如 shop.prices）
+                lines.append(f'{prefix}{key}: {{}}')
+                continue
             lines.append(f'{prefix}{key}:')
             _render_yaml_lines(lines, value, sub if isinstance(sub, dict) else {}, indent + 1)
             continue

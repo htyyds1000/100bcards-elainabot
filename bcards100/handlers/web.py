@@ -14,7 +14,11 @@
     - ``GET  /api/ext/bcards100/state``          → ``{save, revision}``
     - ``POST /api/ext/bcards100/state``          → 200 / **409**（附最新 ``save, revision``）
 * 网页本体：``GET /bcards/``（返回用户自己放的原版 index.html，并在 ``</head>`` 前注入
-  ``bridge.js``）、``GET /bcards/bridge.js``。
+  ``bridge.js``）、``GET /bcards/bridge.js``、``GET /bcards/config.js``。
+* 跨域（把网页托管到 GitHub Pages）：接口按配置 ``web.allowed_origins`` 白名单回
+  ``Access-Control-Allow-Origin`` + ``Allow-Credentials``，``OPTIONS`` 预检回 204；
+  来自其它源时 token cookie 用 ``SameSite=None; Secure``（同源仍是 ``Lax``）。
+  没配白名单 = 空列表 = 只支持同源，行为与以前完全一致。
 
 token 只走 ``httpOnly`` cookie（``bcards_token``），不进 URL、不打日志。
 ``key`` 必须全局唯一，``main.on_unload`` 会调用 :func:`unregister` 注销页面与路由。
@@ -52,6 +56,12 @@ STATE_PATH = '/api/ext/bcards100/state'
 #: 原版网页（用户自己放）与桥接脚本
 SITE_PATH = '/bcards/'
 BRIDGE_PATH = '/bcards/bridge.js'
+#: 接口地址小配置（同源部署留空，托管到 GitHub Pages 时填插件 https 域名）
+CONFIG_PATH = '/bcards/config.js'
+#: config.js 在页面里的外链标签（build_site.py 与运行时注入共用同一份写法）
+CONFIG_TAG = '<script src="config.js"></script>'
+#: 三个站点路径（/bcards/ 页面、桥接脚本、接口地址配置）
+SITE_PATHS = (SITE_PATH, BRIDGE_PATH, CONFIG_PATH)
 # 桥接脚本**内联**注入（原来是 <script src="/bcards/bridge.js">，容易被代理/浏览器
 # 缓存成旧版本，导致"改了没生效"）。内联后 HTML 的 ETag 会随脚本变化，天然无缓存问题。
 BRIDGE_SRC_MARK = '/bcards/bridge.js'
@@ -65,6 +75,12 @@ SAVE_KEY = 'human-archive-pixel-2'
 
 #: 预览页允许的宽度（与前端下拉框一致）
 WIDTHS = (640, 760, 900, 1080)
+
+#: 跨域预检（OPTIONS）返回的固定内容：bridge.js 只会发 GET / 带 JSON 的 POST
+CORS_METHODS = 'GET, POST, OPTIONS'
+CORS_HEADERS = 'Content-Type'
+#: 让浏览器把预检结果缓存 10 分钟，省掉每次写存档前的一次 OPTIONS
+CORS_MAX_AGE = '600'
 
 
 def register() -> None:
@@ -91,6 +107,10 @@ def unregister() -> None:
         ('GET', WHOAMI_PATH),
         ('GET', STATE_PATH),
         ('POST', STATE_PATH),
+        ('OPTIONS', LOGIN_NEW_PATH),
+        ('OPTIONS', LOGIN_POLL_PATH),
+        ('OPTIONS', WHOAMI_PATH),
+        ('OPTIONS', STATE_PATH),
     ):
         unregister_route(method, path)
     # /bcards/ 与 /bcards/bridge.js 挂在 aiohttp 应用路由上（框架只收 /api/ext/**），
@@ -201,13 +221,111 @@ def _draw_random(count: int, seed: str):
     return persons
 
 
+# ---------------------------------------------------------------------------
+# 跨域（把网页托管到 GitHub Pages）：CORS 白名单 + 跨站 cookie
+# ---------------------------------------------------------------------------
+# 页面搬到 Pages 之后，网页和接口**不同源**：浏览器要求接口明确回
+#   Access-Control-Allow-Origin: <页面的源>   （带 cookie 时不能用 ``*``，必须精确匹配）
+#   Access-Control-Allow-Credentials: true
+#   Vary: Origin                              （否则缓存会把 A 源的响应喂给 B 源）
+# 并且 token cookie 必须是 ``SameSite=None; Secure``，否则浏览器既不带 cookie 也不给读响应。
+#
+# 白名单读 ``web.allowed_origins``（**不写进** runtime.DEFAULT_CONFIG，用 .get 带默认值）：
+# 不配置就是空列表 → 一个 CORS 头都不回 → 与以前一样只支持同源部署。
+# 想开 Pages，在 data/config.yaml 里加：
+#   web:
+#     allowed_origins:
+#       - https://<用户名>.github.io      # 注意：是"源"，不带仓库路径、不带结尾斜杠
+
+
+def _allowed_origins() -> set:
+    """``web.allowed_origins`` 白名单（精确匹配的 origin 字符串集合）。"""
+    try:
+        raw = runtime.config_get('web.allowed_origins', [])
+    except Exception:            # 配置坏了也不能让接口挂掉，退化回"只支持同源"
+        runtime.log.warning('读取 web.allowed_origins 失败，按空白名单处理')
+        return set()
+    if isinstance(raw, str):
+        raw = raw.replace(',', ' ').split()
+    origins: set = set()
+    if isinstance(raw, (list, tuple, set)):
+        for item in raw:
+            text = str(item or '').strip().rstrip('/')
+            if text:
+                origins.add(text)
+    return origins
+
+
+def _origin_of(request: web.Request) -> str:
+    """请求带的 ``Origin``（没有就返回空串）。"""
+    return (request.headers.get('Origin') or '').strip().rstrip('/')
+
+
+def _allowed_origin(request: web.Request) -> str:
+    """命中白名单时返回该 origin，否则返回空串（= 不回任何 CORS 头）。"""
+    origin = _origin_of(request)
+    if not origin:
+        return ''
+    return origin if origin in _allowed_origins() else ''
+
+
+def _origin_host(origin: str) -> str:
+    """``https://a.b:443`` → ``a.b:443``（只留 host[:port]，用于判断是否同源）。"""
+    text = str(origin or '').strip()
+    if '//' in text:
+        text = text.split('//', 1)[1]
+    return text.split('/', 1)[0].lower()
+
+
+def _cross_site(request: web.Request) -> bool:
+    """请求是否来自"另一个源"——决定 token cookie 用 ``None; Secure`` 还是 ``Lax``。
+
+    这里只比 ``Origin`` 的 host 与 ``Host`` 头（不比 scheme：反代后面 scheme 常被改写，
+    而 SameSite 只看站点，不看 https/http）。
+    """
+    origin = _origin_of(request)
+    if not origin:
+        return False
+    host = (request.headers.get('Host') or '').strip().lower()
+    if not host:
+        return True
+    return _origin_host(origin) != host
+
+
+def _apply_cors(request: web.Request, response: web.Response) -> web.Response:
+    """给响应补 CORS 头（只有命中白名单的 origin 才补，避免把接口变成公开接口）。"""
+    origin = _allowed_origin(request)
+    if not origin:
+        return response
+    response.headers['Access-Control-Allow-Origin'] = origin
+    response.headers['Access-Control-Allow-Credentials'] = 'true'
+    response.headers['Vary'] = 'Origin'
+    return response
+
+
+def _cors_wrap(handler):
+    """给处理函数统一套上"回程补 CORS 头"（401/403/409/429 也一样补）。"""
+
+    async def wrapped(request: web.Request):
+        response = await handler(request)
+        if isinstance(response, web.Response):
+            return _apply_cors(request, response)
+        return response
+
+    wrapped.__name__ = getattr(handler, '__name__', 'cors_wrapped')
+    wrapped.__doc__ = handler.__doc__
+    return wrapped
+
+
 @register_route('GET', PREVIEW_PATH)
+@_cors_wrap
 async def api_preview(request: web.Request):
     """``GET /api/ext/bcards100/preview``（需要面板登录）。"""
     return await handle_preview(request)
 
 
 @register_route('GET', STATUS_PATH)
+@_cors_wrap
 async def api_status(request: web.Request):
     """插件自检信息：模块就绪状态、存档统计、缓存。"""
     from ..game import store
@@ -254,19 +372,33 @@ async def _read_json(request: web.Request):
     return data if isinstance(data, dict) else None
 
 
-def _set_token_cookie(response: web.Response, token: str) -> web.Response:
-    """把 token 写进 ``httpOnly`` cookie（不进 URL、不进日志、不进 localStorage）。"""
-    response.set_cookie(
-        auth.TOKEN_COOKIE, token,
-        max_age=COOKIE_MAX_AGE, path='/', httponly=True, samesite='Lax',
-    )
+def _set_token_cookie(response: web.Response, token: str,
+                      cross_site: bool = False) -> web.Response:
+    """把 token 写进 ``httpOnly`` cookie（不进 URL、不进日志、不进 localStorage）。
+
+    ``cross_site=True``（请求来自 GitHub Pages 等其它源）时必须 ``SameSite=None; Secure``：
+    SameSite 默认的 ``Lax`` 在跨站 XHR 里根本不会被带上，网页会一直显示"未登录"。
+    ``Secure`` 要求接口本身跑在 https 上——这就是部署文档强调必须上 HTTPS 的原因。
+    """
+    kwargs = {'max_age': COOKIE_MAX_AGE, 'path': '/', 'httponly': True}
+    if cross_site:
+        kwargs['samesite'] = 'None'
+        kwargs['secure'] = True
+    else:
+        kwargs['samesite'] = 'Lax'
+    response.set_cookie(auth.TOKEN_COOKIE, token, **kwargs)
     return response
 
 
-def _clear_token_cookie(response: web.Response) -> web.Response:
+def _clear_token_cookie(response: web.Response,
+                        cross_site: bool = False) -> web.Response:
     """清掉失效的 cookie，避免浏览器一直带着死 token。"""
     try:
-        response.del_cookie(auth.TOKEN_COOKIE, path='/')
+        kwargs = {'path': '/'}
+        if cross_site:            # 属性与下发时保持一致，跨域下才能真正删掉
+            kwargs['samesite'] = 'None'
+            kwargs['secure'] = True
+        response.del_cookie(auth.TOKEN_COOKIE, **kwargs)
     except Exception:
         pass
     return response
@@ -274,6 +406,7 @@ def _clear_token_cookie(response: web.Response) -> web.Response:
 
 async def _current_user(request: web.Request):
     """从 cookie 解出 openid；未登录返回 ``(None, 401 响应)``。"""
+    cross_site = _cross_site(request)
     token = (request.cookies.get(auth.TOKEN_COOKIE) or '').strip()
     openid = None
     if token:
@@ -283,12 +416,15 @@ async def _current_user(request: web.Request):
             runtime.log.exception('登录态校验失败')
             return None, _error('登录态校验失败，请稍后再试', 500)
     if not openid:
+        # 未授权的跨域请求同样是 401：只回一句错误说明，不带任何存档字段
         return None, _clear_token_cookie(
-            _error('未登录：请先在网页上获取登录码，并在 QQ 里发给机器人确认', 401))
+            _error('未登录：请先在网页上获取登录码，并在 QQ 里发给机器人确认', 401),
+            cross_site)
     return openid, None
 
 
 @register_route('POST', LOGIN_NEW_PATH, auth=False)
+@_cors_wrap
 async def api_login_new(request: web.Request):
     """``POST /login/new``：签发一个 6 位登录码（5 分钟有效）。"""
     try:
@@ -300,6 +436,7 @@ async def api_login_new(request: web.Request):
 
 
 @register_route('POST', LOGIN_POLL_PATH, auth=False)
+@_cors_wrap
 async def api_login_poll(request: web.Request):
     """``POST /login/poll``：码已确认 → 签发 token（``Set-Cookie``）；未确认 202；作废 410。"""
     payload = await _read_json(request)
@@ -326,10 +463,11 @@ async def api_login_poll(request: web.Request):
         runtime.log.exception('登录码校验失败')
         return _error('服务器开小差了，请稍后再试', 500)
     response = web.json_response({'ok': True, 'token': token})
-    return _set_token_cookie(response, token)
+    return _set_token_cookie(response, token, _cross_site(request))
 
 
 @register_route('GET', WHOAMI_PATH, auth=False)
+@_cors_wrap
 async def api_login_whoami(request: web.Request):
     """``GET /login/whoami``：当前登录身份（掩码）+ 卡片数，用于网页显示"已登录为 xxx"。"""
     openid, denied = await _current_user(request)
@@ -380,6 +518,7 @@ def _take_write_slot(openid: str) -> bool:
 
 
 @register_route('GET', STATE_PATH, auth=False)
+@_cors_wrap
 async def api_state_get(request: web.Request):
     """``GET /state``：取服务端存档 + revision（网页打开页面时第一步就调它）。"""
     openid, denied = await _current_user(request)
@@ -398,6 +537,7 @@ async def api_state_get(request: web.Request):
 
 
 @register_route('POST', STATE_PATH, auth=False)
+@_cors_wrap
 async def api_state_post(request: web.Request):
     """``POST /state``：带 revision 写回存档；revision 对不上 → 409 + 最新存档。"""
     openid, denied = await _current_user(request)
@@ -446,6 +586,35 @@ async def api_state_post(request: web.Request):
 
 
 # ---------------------------------------------------------------------------
+# 跨域预检：跨源页面发 POST + JSON 之前，浏览器会先发一次 OPTIONS
+# ---------------------------------------------------------------------------
+
+
+@register_route('OPTIONS', STATE_PATH, auth=False)
+@register_route('OPTIONS', WHOAMI_PATH, auth=False)
+@register_route('OPTIONS', LOGIN_POLL_PATH, auth=False)
+@register_route('OPTIONS', LOGIN_NEW_PATH, auth=False)
+async def api_preflight(request: web.Request):
+    """``OPTIONS``：命中白名单回 204 + CORS 头；没命中 403（不回任何数据）。
+
+    这些接口本身不产生副作用，所以预检不需要鉴权（``auth=False``）——浏览器发预检时
+    **不带 cookie**，带鉴权的预检只能永远失败。
+    """
+    origin = _allowed_origin(request)
+    if not origin:
+        return _error('该来源不在 web.allowed_origins 白名单里：请在插件配置里加上它的源', 403)
+    response = web.Response(status=204)
+    response.headers['Access-Control-Allow-Origin'] = origin
+    response.headers['Access-Control-Allow-Credentials'] = 'true'
+    response.headers['Access-Control-Allow-Methods'] = CORS_METHODS
+    response.headers['Access-Control-Allow-Headers'] = CORS_HEADERS
+    response.headers['Access-Control-Max-Age'] = CORS_MAX_AGE
+    response.headers['Vary'] = ('Origin, Access-Control-Request-Method, '
+                               'Access-Control-Request-Headers')
+    return response
+
+
+# ---------------------------------------------------------------------------
 # 网页本体：/bcards/ 返回原版 index.html（注入 bridge.js）+ /bcards/bridge.js
 # ---------------------------------------------------------------------------
 
@@ -458,6 +627,11 @@ def site_index_path() -> str:
 def bridge_js_path() -> str:
     """桥接脚本的位置（插件自带）。"""
     return runtime.resource_path('assets/web/bridge.js')
+
+
+def config_js_path() -> str:
+    """接口地址配置的位置（同源部署留空，托管到 Pages 时填插件 https 域名）。"""
+    return runtime.resource_path('assets/web/config.js')
 
 
 def _inject_bridge(html: str) -> str:
@@ -477,14 +651,19 @@ def _inject_bridge(html: str) -> str:
 
 
 def _inline_bridge_tag() -> str:
-    """把 bridge.js 内容内联成 <script>…</script>（失败时退回外链）。"""
+    """把 config.js 外链 + bridge.js 内容一起内联/插入（bridge 失败时退回外链脚本）。
+
+    config.js 必须在 bridge **之前**：bridge 启动第一件事就是读 ``window.BCARDS_API_BASE``
+    决定接口前缀（同源留空，Pages 部署填插件 https 域名）。
+    """
+    head = '<!-- bcards:config-js -->\n' + CONFIG_TAG + '\n'
     try:
         script = _read_text(bridge_js_path())
     except OSError:
-        return '<script src="/bcards/bridge.js"></script>'
+        return head + '<script src="/bcards/bridge.js"></script>'
     # </script> 会提前结束内联脚本，必须转义
     safe = script.replace('</script', '<\\/script')
-    return ('<!-- bcards:inline-bridge -->\n<script>\n' + safe + '\n</script>')
+    return (head + '<!-- bcards:inline-bridge -->\n<script>\n' + safe + '\n</script>')
 
 
 _MISSING_PAGE = """<!DOCTYPE html>
@@ -589,9 +768,28 @@ async def _site_bridge(request: web.Request):
         headers={'Cache-Control': 'no-cache'})
 
 
+async def _site_config(request: web.Request):
+    """``GET /bcards/config.js``：接口地址小配置（不是 7MB 页面的一部分，改它不用重建）。
+
+    同源部署时内容是 ``window.BCARDS_API_BASE = '';``（接口走相对路径）；
+    托管到 GitHub Pages 时把它改成插件的 https 域名。
+    """
+    try:
+        script = await asyncio.to_thread(_read_text, config_js_path())
+    except OSError as error:
+        runtime.log.warning(f'读取 config.js 失败: {error}')
+        # 没有这个文件也不该把页面弄挂：回一句空配置，bridge 会按同源处理
+        script = "window.BCARDS_API_BASE = '';\n"
+    return web.Response(
+        text=script, content_type='application/javascript', charset='utf-8',
+        headers={'Cache-Control': 'no-cache'})
+
+
 def site_routes() -> list:
     """``/bcards/**`` 站点路由表 ``[(method, path, handler)]``（web_demo / 测试直接挂载）。"""
-    return [('GET', SITE_PATH, _site_html), ('GET', BRIDGE_PATH, _site_bridge)]
+    return [('GET', SITE_PATH, _site_html),
+            ('GET', BRIDGE_PATH, _site_bridge),
+            ('GET', CONFIG_PATH, _site_config)]
 
 
 def _live_app():
@@ -606,14 +804,14 @@ def _live_app():
 
 def _missing_site_paths(app) -> list:
     """应用路由表里还缺哪些站点路径（热重载时用来避免重复添加）。"""
-    wanted = [SITE_PATH, BRIDGE_PATH]
+    wanted = list(SITE_PATHS)
     try:
         for route in app.router.routes():
             canonical = getattr(getattr(route, 'resource', None), 'canonical', '') or ''
             if canonical in wanted:
                 wanted.remove(canonical)
     except Exception:
-        return [SITE_PATH, BRIDGE_PATH]
+        return list(SITE_PATHS)
     return wanted
 
 
@@ -647,7 +845,8 @@ def register_site_routes(app=None) -> bool:
     if not missing:
         return True  # 已经挂过（热重载 / 重复调用），不重复添加
     handlers = {SITE_PATH: _dispatch_current('_site_html'),
-                BRIDGE_PATH: _dispatch_current('_site_bridge')}
+                BRIDGE_PATH: _dispatch_current('_site_bridge'),
+                CONFIG_PATH: _dispatch_current('_site_config')}
     try:
         for path in missing:
             target.router.add_get(path, handlers[path])
@@ -683,4 +882,9 @@ def api_routes() -> list:
         ('GET', WHOAMI_PATH, api_login_whoami),
         ('GET', STATE_PATH, api_state_get),
         ('POST', STATE_PATH, api_state_post),
+        # 跨域预检（托管到 GitHub Pages 后，浏览器写存档前会先发 OPTIONS）
+        ('OPTIONS', LOGIN_NEW_PATH, api_preflight),
+        ('OPTIONS', LOGIN_POLL_PATH, api_preflight),
+        ('OPTIONS', WHOAMI_PATH, api_preflight),
+        ('OPTIONS', STATE_PATH, api_preflight),
     ]

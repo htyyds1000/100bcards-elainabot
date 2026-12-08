@@ -25,7 +25,19 @@
     <p>现在可以在机器人里发 <code>/抽卡</code>，然后在网页之外查看；网页与原版接通后两端共用一个存档。</p>
     <div class="tip">
       排查提示：如果这一页你都看不到（全白），说明 <code>/bcards/</code> 路由没被访问到，
-      请检查反向代理是否转发了 <code>/bcards/</code> 与 <code>/api/ext/bcards100/</code>。
+      请检查反向代理是否转发了 <code>/bcards/</code>（含 <code>/bcards/config.js</code>、
+      <code>/bcards/bridge.js</code>）与 <code>/api/ext/bcards100/</code>。
+    </div>
+    <div class="tip">
+      接口地址：本页同源部署时 <code>config.js</code> 里的
+      <code>window.BCARDS_API_BASE</code> 应为空字符串；
+      <b>把网页单独托管到 GitHub Pages 时</b>必须填插件的 https 域名，
+      并在插件配置里把页面所在的源加进白名单，否则浏览器会按 CORS 丢掉所有响应：
+      <pre style="margin:8px 0 0;color:#9fe6c4">web:
+  allowed_origins:
+    - https://&lt;用户名&gt;.github.io</pre>
+      详见 <code>docs/DEPLOY.md</code> 的「把网页部署到 GitHub Pages」一节。
+      <br>另外 https 页面请求 <b>http</b> 接口会被浏览器按混合内容直接拦掉，接口必须上 HTTPS。
     </div>
   </div>
 </body>

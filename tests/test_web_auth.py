@@ -407,7 +407,7 @@ def test_site_page_without_index_explains_where_to_put_it(data_dir, tmp_path, mo
 
 
 def test_site_page_injects_bridge_before_head(data_dir, tmp_path, monkeypatch):
-    """有原版 index.html 时：响应里含 bridge.js，且注入点在 </head> 之前。"""
+    """有原版 index.html 时：响应里含 config.js + 内联 bridge.js，且都在 </head> 之前。"""
     async def flow():
         plugin = _plugin()
         target = tmp_path / 'index.html'
@@ -423,13 +423,38 @@ def test_site_page_injects_bridge_before_head(data_dir, tmp_path, monkeypatch):
             assert response.status == 200
             assert response.content_type == 'text/html'
             text = await response.text()
-            assert text.count('/bcards/bridge.js') == 1
-            # 必须在 </head> 之前、在原版游戏脚本之前
-            assert text.index('/bcards/bridge.js') < text.lower().index('</head>')
-            assert text.index('/bcards/bridge.js') < text.index('__gameStarted')
+            # 桥接脚本内联（不再是外链请求），config.js 外链排在它前面
+            assert plugin.CONFIG_TAG in text
+            assert 'bcards:inline-bridge' in text
+            assert text.count('bcards:inline-bridge') == 1
+            # 顺序：config.js → 内联 bridge → </head> → 原版游戏脚本
+            assert text.index(plugin.CONFIG_TAG) < text.index('bcards:inline-bridge')
+            assert text.index('bcards:inline-bridge') < text.lower().index('</head>')
+            assert text.index('bcards:inline-bridge') < text.index('__gameStarted')
             # 原版内容一字不动
             assert '<canvas id="c"></canvas>' in text
             assert text.startswith('<!DOCTYPE html>')
+
+    _run(flow())
+
+
+def test_site_page_hides_about_and_data_entries(data_dir, tmp_path, monkeypatch):
+    """页面响应里带"藏掉说明/存档数据入口"的样式与处理（原版 7MB 文件不动）。"""
+    async def flow():
+        plugin = _plugin()
+        target = tmp_path / 'index.html'
+        target.write_text(
+            '<!DOCTYPE html><html><head><title>t</title></head><body>'
+            '<button id="aboutButton"></button><button id="dataButton"></button>'
+            '</body></html>', encoding='utf-8')
+        monkeypatch.setattr(plugin, 'site_index_path', lambda: str(target))
+        async with TestClient(TestServer(_app(plugin))) as client:
+            text = await (await client.get(plugin.SITE_PATH)).text()
+            assert '#aboutButton, #dataButton' in text
+            assert 'display: none !important' in text
+            assert 'hideNativeEntries' in text
+            # 原版节点本身还在（由 bridge 运行时挪进隐藏容器，不在合成阶段删）
+            assert text.count('id="aboutButton"') == 1
 
     _run(flow())
 
@@ -444,7 +469,9 @@ def test_bridge_js_served(data_dir):
             assert 'javascript' in response.content_type
             script = await response.text()
             assert "human-archive-pixel-2" in script
-            assert "var API = '/api/ext/bcards100'" in script
+            # 接口前缀由 config.js 里的 window.BCARDS_API_BASE 决定（同源留空 → 相对路径）
+            assert "window.BCARDS_API_BASE" in script
+            assert "var API = API_BASE + '/api/ext/bcards100'" in script
             for endpoint in ("'/state'", "'/login/new'", "'/login/poll'"):
                 assert endpoint in script
             # 不引第三方库；token 不进 localStorage（只走 httpOnly cookie）
@@ -526,3 +553,152 @@ def test_site_routes_noop_without_framework(data_dir, monkeypatch):
 
     monkeypatch.setattr(application, 'get_app', lambda: None)
     assert plugin.register_site_routes() is False
+
+
+# ---------------------------------------------------------------------------
+# P4：跨域 —— 把网页托管到 GitHub Pages（CORS 白名单 + 跨站 cookie + config.js）
+# ---------------------------------------------------------------------------
+
+#: 典型的 Pages 页面源（不带仓库路径，也不带结尾斜杠）
+PAGES_ORIGIN = 'https://htyyds1000.github.io'
+
+
+def _allow_origins(monkeypatch, plugin, origins):
+    """把 ``web.allowed_origins`` 换成给定白名单（等价于改 data/config.yaml）。"""
+    def fake_config_get(path, default=None):
+        if path == 'web.allowed_origins':
+            return list(origins)
+        return default
+
+    monkeypatch.setattr(plugin.runtime, 'config_get', fake_config_get)
+
+
+def test_config_js_served(data_dir):
+    """/bcards/config.js 能取到：同源部署默认留空（接口走相对路径）。"""
+    async def flow():
+        plugin = _plugin()
+        async with TestClient(TestServer(_app(plugin))) as client:
+            response = await client.get(plugin.CONFIG_PATH)
+            assert response.status == 200
+            assert 'javascript' in response.content_type
+            assert response.headers['Cache-Control'] == 'no-cache'
+            text = await response.text()
+            assert "window.BCARDS_API_BASE = '';" in text
+            assert 'allowed_origins' in text   # 注释里写清楚跨域怎么配
+
+    _run(flow())
+
+
+def test_no_cors_headers_without_whitelist(data_dir):
+    """不配 web.allowed_origins（默认空）：一个 CORS 头都不回，行为与以前一致。"""
+    async def flow():
+        plugin = _plugin()
+        async with TestClient(TestServer(_app(plugin))) as client:
+            response = await client.options(
+                plugin.STATE_PATH,
+                headers={'Origin': PAGES_ORIGIN,
+                         'Access-Control-Request-Method': 'POST'})
+            assert response.status == 403
+            assert 'Access-Control-Allow-Origin' not in response.headers
+            assert (await response.json())['ok'] is False
+
+            # 未授权的跨域读：401，且响应体里没有任何存档字段
+            response = await client.get(plugin.STATE_PATH,
+                                        headers={'Origin': PAGES_ORIGIN})
+            assert response.status == 401
+            assert 'Access-Control-Allow-Origin' not in response.headers
+            body = await response.json()
+            assert body['ok'] is False and 'save' not in body
+
+    _run(flow())
+
+
+def test_preflight_ok_for_whitelisted_origin(data_dir, monkeypatch):
+    """白名单命中：OPTIONS 预检 204 + ACAO/ACAC/Methods/Headers/Vary。"""
+    async def flow():
+        plugin = _plugin()
+        _allow_origins(monkeypatch, plugin, [PAGES_ORIGIN])
+        async with TestClient(TestServer(_app(plugin))) as client:
+            for path in (plugin.LOGIN_NEW_PATH, plugin.LOGIN_POLL_PATH,
+                         plugin.WHOAMI_PATH, plugin.STATE_PATH):
+                response = await client.options(
+                    path,
+                    headers={'Origin': PAGES_ORIGIN,
+                             'Access-Control-Request-Method': 'POST',
+                             'Access-Control-Request-Headers': 'content-type'})
+                assert response.status == 204
+                headers = response.headers
+                assert headers['Access-Control-Allow-Origin'] == PAGES_ORIGIN
+                assert headers['Access-Control-Allow-Credentials'] == 'true'
+                assert 'POST' in headers['Access-Control-Allow-Methods']
+                assert 'Content-Type' in headers['Access-Control-Allow-Headers']
+                assert 'Origin' in headers['Vary']
+                assert await response.text() == ''
+
+            # 不在白名单里的源仍然是 403（白名单是精确匹配，不是"有配就全放"）
+            response = await client.options(
+                plugin.STATE_PATH,
+                headers={'Origin': 'https://evil.example.com',
+                         'Access-Control-Request-Method': 'POST'})
+            assert response.status == 403
+            assert 'Access-Control-Allow-Origin' not in response.headers
+
+    _run(flow())
+
+
+def test_cors_headers_on_authorized_get(data_dir, monkeypatch):
+    """白名单来源的已登录请求：响应带 ACAO/ACAC/Vary，正常返回存档。"""
+    async def flow():
+        plugin = _plugin()
+        _allow_origins(monkeypatch, plugin, [PAGES_ORIGIN])
+        async with TestClient(TestServer(_app(plugin))) as client:
+            code = (await (await client.post(
+                plugin.LOGIN_NEW_PATH, headers={'Origin': PAGES_ORIGIN})).json())['code']
+            _auth().confirm(code, 'openid-test-user')
+            response = await client.post(plugin.LOGIN_POLL_PATH, json={'code': code},
+                                         headers={'Origin': PAGES_ORIGIN})
+            assert response.status == 200
+            token = (await response.json())['token']
+            response = await client.get(
+                plugin.STATE_PATH,
+                headers={**_token_cookie(token), 'Origin': PAGES_ORIGIN})
+            assert response.status == 200
+            assert response.headers['Access-Control-Allow-Origin'] == PAGES_ORIGIN
+            assert response.headers['Access-Control-Allow-Credentials'] == 'true'
+            assert 'Origin' in response.headers['Vary']
+            assert isinstance((await response.json())['save'], dict)
+
+    _run(flow())
+
+
+def test_cross_site_cookie_is_same_site_none_secure(data_dir, monkeypatch):
+    """跨源登录：cookie 用 SameSite=None; Secure；同源仍是 SameSite=Lax。"""
+    async def flow():
+        plugin = _plugin()
+        _allow_origins(monkeypatch, plugin, [PAGES_ORIGIN])
+        async with TestClient(TestServer(_app(plugin))) as client:
+            # ① 跨源（Pages → 插件域名）
+            code = (await (await client.post(
+                plugin.LOGIN_NEW_PATH, headers={'Origin': PAGES_ORIGIN})).json())['code']
+            _auth().confirm(code, 'openid-test-user')
+            response = await client.post(plugin.LOGIN_POLL_PATH, json={'code': code},
+                                         headers={'Origin': PAGES_ORIGIN})
+            assert response.status == 200
+            cookie = response.headers.getall('Set-Cookie')[0]
+            assert 'SameSite=None' in cookie
+            assert 'Secure' in cookie
+            assert 'HttpOnly' in cookie
+
+            # ② 同源（页面由插件自己发）：Origin 与 Host 一致 → Lax，不能带 Secure
+            same_origin = str(client.make_url('/')).rstrip('/')
+            code = (await (await client.post(
+                plugin.LOGIN_NEW_PATH, headers={'Origin': same_origin})).json())['code']
+            _auth().confirm(code, 'openid-test-user')
+            response = await client.post(plugin.LOGIN_POLL_PATH, json={'code': code},
+                                         headers={'Origin': same_origin})
+            assert response.status == 200
+            cookie = response.headers.getall('Set-Cookie')[0]
+            assert 'SameSite=Lax' in cookie
+            assert 'Secure' not in cookie
+
+    _run(flow())

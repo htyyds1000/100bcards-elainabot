@@ -1234,6 +1234,8 @@ html.tab-layout #frame>main>section:not(#homeView){flex-shrink:0;padding-top:12p
 .dialog-body .gift-message:empty{display:none}</style>
 
 
+<!-- bcards:config-js -->
+<script src="config.js"></script>
 <!-- bcards:inline-bridge -->
 <script>
 /*!
@@ -1242,13 +1244,23 @@ html.tab-layout #frame>main>section:not(#homeView){flex-shrink:0;padding-top:12p
  * 由服务端 GET /bcards/ 注入到原版 index.html 的 </head> 之前 —— 原版游戏脚本在 body 里、
  * 解析即启动，所以只有"抢在 head 末尾同步执行"才能保证顺序。
  *
- * 它只做三件事，原版玩法 / UI / 渲染一行都不改：
+ * 它只做四件事，原版玩法 / 渲染一行都不改：
  *   1. 打开页面先**同步**向服务端要存档：
  *        401 → 整页隐藏 + 登录浮层（未登录不能玩，原版脚本即便跑了也碰不到交互）
  *        200 → 把服务端存档写进 localStorage['human-archive-pixel-2']，原版照常启动
  *   2. 拦截原版 storeSave() 对 localStorage 的写入，防抖 500ms 回写服务端；
  *      页面隐藏 / 关闭时用 keepalive 强制 flush。
  *   3. 右下角一个小圆点表示同步状态；收到 409 就用服务端最新存档覆盖本地并刷新。
+ *   4. 藏掉原版自带的「说明」(ⓘ #aboutButton) 与「存档数据」(📄 #dataButton) 两个入口
+ *      （只注入 CSS + 把节点挪进隐藏容器，7MB 的 index.html 一个字都不用改）。
+ *
+ * 部署形态有两种，靠 config.js 里的 window.BCARDS_API_BASE 区分：
+ *   * **同源**：页面由插件自己发（/bcards/），BCARDS_API_BASE 留空 → 接口走相对路径；
+ *   * **跨域**：页面托管在 GitHub Pages 之类的地方，BCARDS_API_BASE 填插件 https 域名
+ *     → 所有请求都带 credentials（cookie 由服务端下发 SameSite=None; Secure），
+ *       接口侧要配 web.allowed_origins 白名单（见 docs/DEPLOY.md）。
+ *     跨域首屏无法保证"同步"拿到存档（浏览器可能拦掉同步跨域 XHR），所以退化成
+ *     "先异步取存档写镜像 → reload 一次" 的两段式启动（见 primeRemote）。
  *
  * 数据只有一份：服务端 sqlite 是唯一权威来源，localStorage 只是运行时镜像。
  * 纯原生 JS，无依赖；目标 iOS Safari 14+（只用 Promise / XMLHttpRequest / fetch）。
@@ -1258,13 +1270,19 @@ html.tab-layout #frame>main>section:not(#homeView){flex-shrink:0;padding-top:12p
 
   // ---- 与原版 / 服务端约定好的常量 -------------------------------------------
   var STORE_KEY = 'human-archive-pixel-2';       // 原版的 localStorage 键，一字不差
-  var API = '/api/ext/bcards100';
+  // 接口前缀：同源部署时 config.js 留空 → 相对路径；托管在 GitHub Pages 等其它源时
+  // config.js 里填插件域名（如 https://bot.521ht.top）→ 绝对地址（跨域 + cookie）。
+  var API_BASE = String(window.BCARDS_API_BASE || '').replace(/\/+$/, '');
+  var API = API_BASE + '/api/ext/bcards100';
   var STATE_URL = API + '/state';
   var LOGIN_NEW_URL = API + '/login/new';
   var LOGIN_POLL_URL = API + '/login/poll';
   var POLL_INTERVAL = 2000;                      // 登录轮询间隔
   var LOGIN_TTL_MS = 5 * 60 * 1000;              // 登录码有效期（与服务端一致）
   var FLUSH_DELAY = 500;                         // 回写防抖
+  // 跨域首屏"预热"标记：写在 URL 片段里（#bcards-prime=<revision>），reload 后立刻清掉。
+  // 用它而不是 sessionStorage：隐私模式下 sessionStorage 可能直接被禁，那会变成无限 reload。
+  var PRIME_HASH = 'bcards-prime';
 
   var FONT = '-apple-system,BlinkMacSystemFont,"PingFang SC","Microsoft YaHei",sans-serif';
 
@@ -1313,7 +1331,11 @@ html.tab-layout #frame>main>section:not(#homeView){flex-shrink:0;padding-top:12p
     try {
       xhr.open(method, url, false);
       xhr.withCredentials = true;
-      xhr.setRequestHeader('Content-Type', 'application/json');
+      // 只有带请求体时才加 Content-Type：GET 保持"简单请求"，跨域时不会触发预检
+      // （同步 XHR 没法完成预检，加上头反而必挂）。
+      if (body !== undefined && body !== null) {
+        xhr.setRequestHeader('Content-Type', 'application/json');
+      }
       xhr.send(body === undefined ? null : body);
     } catch (e) {
       return { status: 0, data: null };
@@ -1333,8 +1355,10 @@ html.tab-layout #frame>main>section:not(#homeView){flex-shrink:0;padding-top:12p
       }
       try {
         xhr.open(method, url, true);
-        xhr.withCredentials = true;
-        xhr.setRequestHeader('Content-Type', 'application/json');
+        xhr.withCredentials = true;   // 跨域也要带上 httpOnly cookie（服务端回 Allow-Credentials）
+        if (body !== undefined && body !== null) {
+          xhr.setRequestHeader('Content-Type', 'application/json');
+        }
         xhr.onload = function () { finish(xhr.status, xhr.responseText); };
         xhr.onerror = function () { finish(0, ''); };
         xhr.ontimeout = function () { finish(0, ''); };
@@ -1345,6 +1369,17 @@ html.tab-layout #frame>main>section:not(#homeView){flex-shrink:0;padding-top:12p
     });
   }
 
+  /** 接口地址是否与当前页面不同源（Pages 部署：页面在 github.io，接口在插件域名）。 */
+  function crossOrigin() {
+    if (!API_BASE) return false;
+    if (API_BASE.charAt(0) === '/' || API_BASE.indexOf('http') !== 0) return false;
+    try {
+      return API_BASE.indexOf(String(window.location.origin || '')) !== 0;
+    } catch (e) {
+      return true;   // 判断不出来就按跨域走更保守的路径
+    }
+  }
+
   /** 往页面里塞节点：body 还没解析出来时退到 documentElement（window.stop 场景）。 */
   function mount(node) {
     var target = document.body || document.documentElement;
@@ -1353,6 +1388,107 @@ html.tab-layout #frame>main>section:not(#homeView){flex-shrink:0;padding-top:12p
     } catch (e) {
       try { document.documentElement.appendChild(node); } catch (e2) { /* 放弃 */ }
     }
+  }
+
+  // ---- 去掉原版「说明」「存档数据」两个入口 -----------------------------------
+  // 这两个按钮是原版 index.html 里写死的内联节点：
+  //   #aboutButton（右上角 ⓘ，点开"关于/隐私政策"）、#dataButton（📄 存档数据：导出/导入/清除）。
+  // 存档只有服务端一份，这两个入口对玩家没意义（导出/导入还可能造出第二份数据），
+  // 所以这里只用 bridge 处理，7MB 的原版页面一个字都不改：
+  //   1. 注入一条 CSS（display:none !important）先把 ⓘ / 📄 藏掉，首帧就不会闪出来；
+  //   2. DOM 就绪后再把节点挪进一个隐藏容器：等价于 remove()，但节点还留在文档里，
+  //      原版启动时调用的 paintAboutButton() / paintDataButton() 仍然 getElementById 得到它，
+  //      不会因为 null 而抛错把整页脚本带崩。
+  var HIDE_ID = '__bcards_hide_entries';
+  var PARK_ID = '__bcards_parked_entries';
+  var HIDE_CSS = '#aboutButton, #dataButton, #sharedDock .entry[data-entry="data"] { display: none !important; }';
+  var HIDE_IDS = ['aboutButton', 'dataButton'];
+
+  function injectHideStyle() {
+    if (document.getElementById(HIDE_ID)) return;
+    try {
+      var node = document.createElement('style');
+      node.id = HIDE_ID;
+      node.appendChild(document.createTextNode(HIDE_CSS));
+      (document.head || document.documentElement).appendChild(node);
+    } catch (e) { /* 忽略：还有下面的节点挪移兜底 */ }
+  }
+
+  function parkEntries() {
+    var park = document.getElementById(PARK_ID);
+    for (var index = 0; index < HIDE_IDS.length; index++) {
+      var node = document.getElementById(HIDE_IDS[index]);
+      if (!node) continue;
+      try {
+        node.style.setProperty('display', 'none', 'important');
+        node.setAttribute('aria-hidden', 'true');
+      } catch (e) { /* 忽略 */ }
+      if (!park) {
+        park = el('div', 'display:none !important;');
+        park.id = PARK_ID;
+        park.setAttribute('aria-hidden', 'true');
+        mount(park);
+        if (!park.parentNode) park = null;   // 挂不上就只靠 CSS 隐藏
+      }
+      if (park && node.parentNode !== park) {
+        try { park.appendChild(node); } catch (e2) { /* 忽略 */ }
+      }
+    }
+  }
+
+  function hideNativeEntries() {
+    injectHideStyle();
+    parkEntries();
+    // 原版启动期会重绘这两个按钮、也可能重排 dock；隔几拍各兜一次（有限次数，不做常驻轮询）
+    var delays = [0, 300, 1000, 2500];
+    for (var index = 0; index < delays.length; index++) {
+      setTimeout(function () {
+        injectHideStyle();
+        parkEntries();
+      }, delays[index]);
+    }
+  }
+
+  // ---- 跨域「预热」标记（URL 片段） -----------------------------------------
+
+  function readPrime() {
+    var raw = '';
+    try {
+      raw = String(window.location.hash || '');
+    } catch (e) {
+      return null;
+    }
+    var prefix = '#' + PRIME_HASH + '=';
+    if (raw.indexOf(prefix) !== 0) return null;
+    var revision = parseInt(decodeURIComponent(raw.slice(prefix.length)), 10);
+    if (isNaN(revision) || revision < 0) return null;
+    var text = null;
+    try {
+      text = window.localStorage.getItem(STORE_KEY);
+    } catch (e2) {
+      text = null;
+    }
+    if (!text) return null;        // 镜像没写成功就别装已登录
+    return { revision: revision };
+  }
+
+  function writePrime(revisionValue) {
+    try {
+      window.location.hash = PRIME_HASH + '=' + encodeURIComponent(String(revisionValue || 0));
+    } catch (e) { /* 忽略：worst case 多一次预热 */ }
+  }
+
+  function clearPrime() {
+    try {
+      var href = String(window.location.href || '');
+      if (href.indexOf('#' + PRIME_HASH + '=') < 0) return;
+      var clean = href.split('#')[0];
+      if (window.history && window.history.replaceState) {
+        window.history.replaceState(null, '', clean);
+      } else {
+        window.location.replace(clean);
+      }
+    } catch (e) { /* 忽略 */ }
   }
 
   // ---- 状态点 & 提示条 ------------------------------------------------------
@@ -1534,7 +1670,7 @@ html.tab-layout #frame>main>section:not(#homeView){flex-shrink:0;padding-top:12p
           if (result.status === 200) {
             setMsg('登录成功，正在进入游戏…', '#39d98a');
             stopPolling();
-            setTimeout(function () { window.location.reload(); }, 200);
+            setTimeout(reloadAfterLogin, 200);
             return;
           }
           if (result.status === 410) {
@@ -1605,6 +1741,110 @@ html.tab-layout #frame>main>section:not(#homeView){flex-shrink:0;padding-top:12p
     showLoginLayer();
     setDot('fail');
     startLoginWatchdog();   // 原版脚本/DOM 重排可能把浮层顶掉，这里持续兜住
+  }
+
+  // ---- 跨域首屏：异步"预热" + reload -----------------------------------------
+  // 同源的页面可以直接用同步 XHR 在 head 里把存档读回来（原版脚本还没开始跑）。
+  // 跨域（GitHub Pages）时浏览器可能直接拦掉同步 XHR，退化成两段式：
+  //   第一段：window.stop() 掐掉 body 解析（原版脚本不会启动读空档）→ 异步取存档
+  //          → 写进 localStorage 镜像 → 带上 #bcards-prime=<revision> reload 一次；
+  //   第二段：reload 后 localStorage 里已经是权威存档，原版脚本正常启动（见 boot）。
+  // 代价是跨域首屏会多一次页面加载（第二次基本走浏览器缓存），换来的是数据不会写错。
+
+  var BUSY_ID = '__bcards_busy_layer';
+
+  function showBusyLayer(text) {
+    var existing = document.getElementById(BUSY_ID);
+    if (existing) {
+      var label = existing.querySelector('[data-bcards-busy]');
+      if (label) label.textContent = text || '正在同步存档…';
+      existing.style.display = 'flex';
+      return;
+    }
+    var card = el('div', CARD_CSS);
+    var title = el('div', 'font:700 19px/1.4 ' + FONT + ';', text || '正在同步存档…');
+    title.setAttribute('data-bcards-busy', '1');
+    card.appendChild(title);
+    card.appendChild(el('div', 'margin-top:10px;color:#a9a7bd;font-size:13px;',
+      '存档只存在服务端一份，读完就开始（页面会自动刷新一次）。'));
+    var node = el('div', LAYER_CSS);
+    try {
+      node.id = BUSY_ID;
+      node.style.setProperty('visibility', 'visible', 'important');
+      node.style.setProperty('opacity', '1', 'important');
+      node.style.setProperty('display', 'flex', 'important');
+    } catch (e) { /* 忽略 */ }
+    node.appendChild(card);
+    mount(node);
+  }
+
+  function dropBusyLayer() {
+    var node = document.getElementById(BUSY_ID);
+    if (node && node.parentNode) node.parentNode.removeChild(node);
+  }
+
+  /** 数据目录/服务器连不上时的那句话（顺带提示 Pages 部署最常见的两个坑）。 */
+  function noticeHint() {
+    var text = '存档只存在服务端一份，暂时拿不到就没法开始。请检查网络后点「重试」。';
+    try {
+      var host = String(window.location.hostname || '');
+      if (!API_BASE && /(^|\.)github\.io$/.test(host)) {
+        text += '（当前页面在 GitHub Pages 上：需要在 config.js 里把 BCARDS_API_BASE '
+          + '填成插件的 https 域名，例如 https://bot.example.com）';
+      } else if (crossOrigin()) {
+        text += '（跨域部署：确认接口是 https、并且在插件配置 web.allowed_origins 里'
+          + '写上了页面所在的源，例如 ' + String(window.location.origin || '') + '）';
+      }
+    } catch (e) { /* 忽略 */ }
+    return text;
+  }
+
+  /** 跨域首屏第一段：冻住页面 → 异步取存档 → 写镜像 → reload。 */
+  function primeRemote() {
+    freezePage();
+    setDot('fail');
+    showBusyLayer('正在同步存档…');
+    request('GET', STATE_URL).then(function (result) {
+      if (result.status === 200 && result.data && result.data.save) {
+        writeLocalSave(result.data.save);
+        writePrime(typeof result.data.revision === 'number' ? result.data.revision : 0);
+        window.location.reload();
+        return;
+      }
+      if (result.status === 401) {
+        dropBusyLayer();
+        requireLogin();
+        return;
+      }
+      dropBusyLayer();
+      setDot('fail');
+      showNoticeLayer('连不上服务器', noticeHint());
+    });
+  }
+
+  /** 跨域首屏第二段：镜像已就位，直接进入已登录状态（原版脚本继续启动）。 */
+  function startPrimed(marker) {
+    revision = marker && typeof marker.revision === 'number' ? marker.revision : 0;
+    loggedIn = true;
+    clearPrime();          // 标记只用一次，后续 reload 重新走完整流程
+    hookStorage();
+    bindFlushEvents();
+    setDot('ok');
+  }
+
+  /** 登录成功后的收尾：跨域先把存档写进镜像再 reload，避免第三次加载。 */
+  function reloadAfterLogin() {
+    if (!crossOrigin()) {
+      window.location.reload();
+      return;
+    }
+    request('GET', STATE_URL).then(function (result) {
+      if (result.status === 200 && result.data && result.data.save) {
+        writeLocalSave(result.data.save);
+        writePrime(typeof result.data.revision === 'number' ? result.data.revision : 0);
+      }
+      window.location.reload();
+    });
   }
 
   // ---- 登录浮层看门狗 ------------------------------------------------------
@@ -1729,7 +1969,7 @@ html.tab-layout #frame>main>section:not(#homeView){flex-shrink:0;padding-top:12p
       if (window.fetch) {
         window.fetch(STATE_URL, {
           method: 'POST',
-          credentials: 'same-origin',
+          credentials: 'include',
           keepalive: true,
           headers: { 'Content-Type': 'application/json' },
           body: body
@@ -1754,6 +1994,16 @@ html.tab-layout #frame>main>section:not(#homeView){flex-shrink:0;padding-top:12p
     if (booted) return;
     booted = true;
 
+    // 「说明」「存档数据」两个入口先藏掉（首帧就别让它闪出来）
+    hideNativeEntries();
+
+    // 跨域首屏第二段：上一轮已经把服务端存档写进 localStorage 镜像，直接开玩
+    var primed = readPrime();
+    if (primed) {
+      startPrimed(primed);
+      return;
+    }
+
     var result = syncRequest('GET', STATE_URL);
 
     if (result.status === 200 && result.data && result.data.save) {
@@ -1773,18 +2023,26 @@ html.tab-layout #frame>main>section:not(#homeView){flex-shrink:0;padding-top:12p
       return;
     }
 
+    // 跨域页面上同步 XHR 可能被浏览器直接拦掉（status 0）：改用异步预热 + reload
+    if (result.status === 0 && crossOrigin()) {
+      primeRemote();
+      return;
+    }
+
     // 连不上服务器 / 服务端异常：没有权威存档就不允许开始玩（避免本地变成第二个数据源）
     freezePage();
     setDot('fail');
-    showNoticeLayer('连不上服务器',
-      '存档只存在服务端一份，暂时拿不到就没法开始。请检查网络后点「重试」。');
+    showNoticeLayer('连不上服务器', noticeHint());
   }
 
   // 暴露一点诊断信息（不包含 token）
   window.__bcardsBridge = {
-    version: '1.3.0-ancestor-opacity-fix',
+    version: '1.4.0-pages-cors',
+    api: API,
+    crossOrigin: crossOrigin(),
     state: function () { return { loggedIn: loggedIn, revision: revision, pending: pending !== null }; },
-    flush: flush
+    flush: flush,
+    hideEntries: hideNativeEntries
   };
 
   try {

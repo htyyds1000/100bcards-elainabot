@@ -8,6 +8,8 @@ from __future__ import annotations
 
 from . import buttons, texts  # noqa: F401  （文案与键盘，先导入便于其它模块使用）
 from . import commands  # noqa: F401  （指令，顺带定义共用动作函数）
+from . import shop  # noqa: F401  （金币商店：/商店 /买 + bc:shop / bc:buy）
+from . import auction  # noqa: F401  （拍卖行：/拍卖 /出价 /拍卖行 + 后台结算任务）
 from . import login  # noqa: F401  （网页登录：/登录 <码>）
 from . import share  # noqa: F401  （礼物码 / 分享 / 导入导出等轻指令）
 from . import image  # noqa: F401  （图片 → 礼物码，等价的"从相册导入"）
@@ -20,6 +22,8 @@ __all__ = [
     'buttons',
     'texts',
     'commands',
+    'shop',
+    'auction',
     'login',
     'share',
     'image',

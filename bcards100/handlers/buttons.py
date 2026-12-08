@@ -17,6 +17,9 @@
     bc:level / bc:trophy / bc:my / bc:share / bc:help / bc:settings
     bc:set:render.show_collect_index     切换某个开关
     bc:reset             重置存档（带二次确认）
+    bc:shop:1            商店第 1 页
+    bc:buy:cnRare        买 1 个稀有中国包（``bc:buy:<kind>``）
+    bc:auction:12        看拍卖 #12（``bc:auction:<id>``）
 
 ``bc:tier`` / ``bc:sort`` / ``bc:pg`` / ``bc:fav`` 由 :mod:`handlers.commands` 里
 ``on_binder_interaction`` 处理（``block=True``，不会与 :mod:`handlers.interactions`
@@ -256,6 +259,61 @@ def namesake_menu() -> list[list[dict]]:
     return [
         [_input('🪞 记录同名', '/同名 '), _callback('📚 图鉴', 'binder')],
         [_callback('🎴 抽卡', 'draw', 4), _callback('📖 帮助', 'help', 0)],
+    ]
+
+
+def shop_menu(result: dict) -> list[list[dict]]:
+    """商店键盘：当前页的卡包（点一下就买 1 个）+ 翻页 + 常用动作。"""
+    page = int(result.get('page') or 0)
+    pages = max(1, int(result.get('pages') or 1))
+    rows: list[list[dict]] = []
+    row: list[dict] = []
+    for item in result.get('window') or []:
+        label = f"{str(item.get('name') or item.get('key'))[:6]}·{item.get('price') or 0}"
+        row.append(_callback(label[:10], f"buy:{item.get('key')}", min(4, int(item.get('tier') or 0) + 1)))
+        if len(row) >= 2:
+            rows.append(row)
+            row = []
+    if row:
+        rows.append(row)
+    nav = []
+    if page > 0:
+        nav.append(_callback('⬅️ 上一页', f'shop:{page - 1}', 0))
+    nav.append(_callback(f'{page + 1}/{pages}', f'shop:{page}', 0))
+    if page + 1 < pages:
+        nav.append(_callback('下一页 ➡️', f'shop:{page + 1}', 0))
+    if nav:
+        rows.append(nav[:3])
+    rows.append([_callback('🏪 市场', 'market'), _callback('🎴 抽卡', 'draw', 4),
+                 _input('🔨 拍卖', '/拍卖 ')])
+    return rows
+
+
+def auction_menu(result: dict) -> list[list[dict]]:
+    """拍卖行键盘：列表里的每张卡一个按钮（看详情/出价）+ 上架/出价输入框。"""
+    rows: list[list[dict]] = []
+    row: list[dict] = []
+    for item in result.get('items') or []:
+        label = f"#{item.get('id')} {str(item.get('name') or '卡牌')[:5]}"
+        row.append(_callback(label[:10], f"auction:{item.get('id')}", 1))
+        if len(row) >= 2:
+            rows.append(row)
+            row = []
+    if row:
+        rows.append(row)
+    rows.append([_input('🔨 上架', '/拍卖 '), _input('🙋 出价', '/出价 '),
+                 _callback('📜 我的拍卖', 'auctions_mine', 0)])
+    rows.append([_callback('🛒 商店', 'shop', 4), _callback('🎴 抽卡', 'draw', 4),
+                 _callback('📖 帮助', 'help', 0)])
+    return rows
+
+
+def auction_mine_menu() -> list[list[dict]]:
+    """我的拍卖页键盘。"""
+    return [
+        [_input('🔨 上架', '/拍卖 '), _callback('🔨 拍卖行', 'auctions', 4)],
+        [_callback('🛒 商店', 'shop', 4), _callback('🎴 抽卡', 'draw', 4),
+         _callback('📖 帮助', 'help', 0)],
     ]
 
 

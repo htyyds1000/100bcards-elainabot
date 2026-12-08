@@ -16,6 +16,9 @@ MAINTENANCE = '🛠 1000亿分之一 正在维护中，请稍后再来～'
 PENDING = '🚧 这个功能还在接入中，稍后再试一次吧～'
 ERROR_GENERIC = '💥 出了点小问题，已经记进日志了，稍后再试一次吧～'
 ERROR_TIMEOUT = '⌛ 这次处理超时了，稍后再试一次吧～'
+#: 经济模块（框架 modules/economy）没装/没启用：商店与拍卖整体不可用
+NO_ECONOMY = '❌ 经济模块未加载，请联系管理员（商店与拍卖暂不可用）'
+NO_ECONOMY_SHORT = '❌ 经济模块未加载'
 NEED_OWNER = '🔒 这个指令只有机器人主人可以使用。'
 UNKNOWN_CARD = '❓ 没认出这个编号，格式像这样：0017252811549-0329'
 INVALID_INPUT = '❓ 参数格式不对，发 /帮助 看看用法吧。'
@@ -64,6 +67,54 @@ MARKET_GOLD_LEVEL = '🏅 黄金包要到 {need} 级才能领（每到一个等�
 MARKET_GOT_PACK = '📦 领到 {name} ×{count} 个，去 /抽卡 开掉吧！'
 MARKET_BAD_OFFER = '❓ 这个货架编号不对，点刷新再看看。'
 MARKET_CLAIM_FAILED = '😵 这次没领到，稍后再试一次吧。'
+
+# ---- 商店（金币买卡包；市场那套免费领取照旧保留） ----
+SHOP_TITLE = '🛒 卡包商店'
+SHOP_HINT = '点按钮直接买 1 个；想买多个发 /买 <卡包> <数量>。'
+SHOP_BALANCE = '💰 余额：{balance} 金币'
+SHOP_BALANCE_UNKNOWN = '💰 余额：—（经济模块未加载）'
+SHOP_ITEM = '{index}. {name}（{cards} 张/包）· {price} 金币 · 已有 {owned}'
+SHOP_FREE_NOTE = '市场每天还能免费领基础包，商店只是"想多囤几包"的付费渠道。'
+SHOP_EMPTY = '😴 商店暂时没有上架的卡包，等维护好再来看看。'
+SHOP_PAGE = '第 {page}/{pages} 页 · 共 {total} 种卡包'
+SHOP_USAGE = '用法：/买 <卡包> [数量]　例如 /买 中国包 2（/商店 里能看到全部卡包）'
+SHOP_BOUGHT = '📦 买好了：{name} ×{count} 个，花了 {cost} 金币，余额 {balance}。'
+SHOP_NOT_ENOUGH = '💸 金币不够：这一单要 {cost}（单价 {price} × {count}），你只有 {balance}。'
+SHOP_UNKNOWN_PACK = '❓ 没有这个卡包：{pack}。发 /商店 看看能买什么。'
+SHOP_NOT_FOR_SALE = '🚫 这个卡包不在商店卖：{pack}。'
+SHOP_BAD_COUNT = '❓ 数量要是 1~{limit} 之间的整数。'
+SHOP_PENDING = PENDING
+SHOP_GO_DRAW = '去 /抽卡 开掉吧！'
+
+# ---- 拍卖行 ----
+AUCTION_TITLE = '🔨 拍卖行'
+AUCTION_HINT = '竞价中的卡一直锁在拍卖行：成交后卡进买家收藏、金币进卖家。'
+AUCTION_FEE = '成交税 {percent}%'
+AUCTION_NO_FEE = '暂不收成交税'
+AUCTION_USAGE = ('用法：/拍卖 <编号> <起拍价> 上架；/出价 <拍卖id> <金额> 竞价；'
+                 '/拍卖行 看列表；/我的拍卖 看自己挂的。')
+AUCTION_CREATED = ('✅ 已上架：{name}（{serial}）\n'
+                   '拍卖 id #{id} · 起拍 {start_price} 金币 · {hours} 小时后结束\n'
+                   '这张卡已经从收藏里取出来锁在拍卖行。')
+AUCTION_LIST = '#{id} {name} · 起拍 {start_price} · 当前 {top_bid}（{bidder}）· 还剩 {remain}'
+AUCTION_LIST_NO_BID = '#{id} {name} · 起拍 {start_price} · 还没人出价 · 还剩 {remain}'
+AUCTION_LIST_EMPTY = '🍃 拍卖行现在空空的，第一个上架的说不定能卖出好价。'
+AUCTION_MINE_EMPTY = '📭 你还没挂过拍卖：发 /拍卖 <编号> <起拍价> 试试。'
+AUCTION_MINE_TITLE = '📜 我的拍卖'
+AUCTION_MINE_LINE = '#{id} {name} · {status} · 起拍 {start_price} · 最高 {top_bid}'
+AUCTION_STATUS = {'open': '竞价中', 'sold': '已成交', 'unsold': '流拍退回', 'error': '结算异常'}
+AUCTION_BID_OK = '🙋 出价成功：{name} #{id} 现在是 {amount} 金币（你的余额 {balance}）。'
+AUCTION_BID_LOW = '📉 出价太低了：#{id} 的下一口至少 {min_bid} 金币。'
+AUCTION_BID_SELF = '🚫 这是你自己的拍卖，不能自己抬价。'
+AUCTION_BID_CLOSED = '🔒 这个拍卖已经结束了（{status}）。'
+AUCTION_BID_EXPIRED = '⌛ 这个拍卖已经到期，正在结算，稍后再看 /拍卖行。'
+AUCTION_BID_NOT_FOUND = '❓ 没有这个拍卖 id，发 /拍卖行 看看列表。'
+AUCTION_BID_NOT_ENOUGH = '💸 出价要冻结 {need} 金币，你只有 {balance}，先攒攒吧。'
+AUCTION_CREATE_NOT_OWNED = '🔒 这张卡不在你的收藏里（{card}），先 /抽卡 拿到它。'
+AUCTION_CREATE_LOCKED = '🔨 这张卡已经在拍卖中了（#{id}），等它结束再挂一次。'
+AUCTION_CREATE_BAD_PRICE = '❓ 起拍价要 ≥ 1 金币。'
+AUCTION_CREATE_BAD_CARD = '❓ 认不出这个编号，格式像这样：0017252811549-0329。'
+AUCTION_SETTLED = '🔔 拍卖结算：成交 {sold} 笔、流拍 {unsold} 笔、收税 {fee} 金币。'
 
 # ---- 图鉴 ----
 BINDER_TITLE = '📚 我的图鉴'
@@ -152,7 +203,13 @@ HELP_TITLE = '📖 指令一览'
 HELP_LINES = [
     '/抽卡 开当前卡包',
     '/卡包 选择卡包',
-    '/市场 15 分钟货架',
+    '/市场 15 分钟货架（免费基础包 / 黄金包）',
+    '/商店 金币买卡包',
+    '/买 <卡包> [数量] 买卡包',
+    '/拍卖 <编号> <起拍价> 上架自己的卡',
+    '/出价 <拍卖id> <金额> 竞价',
+    '/拍卖行 拍卖列表',
+    '/我的拍卖 我挂的拍卖',
     '/图鉴 按稀有度筛选 + 排序',
     '/收藏 <编号> 收藏夹（切换 ♥）',
     '/回忆 <名字> 前世回忆',
@@ -479,3 +536,111 @@ def card_table(cards, collect=None) -> str:
             tail,
         ]).rstrip())
     return '\n'.join(rows)
+
+
+# ---------------------------------------------------------------------------
+# 商店 / 拍卖行的文案拼装
+# ---------------------------------------------------------------------------
+
+
+def remain_text(seconds) -> str:
+    """剩余时间：``2 天 3 小时`` / ``12 分`` / ``刚刚结束``。"""
+    try:
+        total = max(0, int(seconds or 0))
+    except (TypeError, ValueError):
+        total = 0
+    if total <= 0:
+        return '刚刚结束'
+    days, rest = divmod(total, 86400)
+    hours, rest = divmod(rest, 3600)
+    minutes = rest // 60
+    if days:
+        return f'{days} 天 {hours} 小时'
+    if hours:
+        return f'{hours} 小时 {minutes} 分'
+    return f'{max(1, minutes)} 分'
+
+
+def shop_lines(result: dict) -> list[str]:
+    """``/商店`` 的文字内容（余额 + 当前页的卡包 + 提示）。"""
+    if not result.get('available', True):
+        lines = [NO_ECONOMY, SHOP_USAGE]
+        window = result.get('window') or []
+        for offset, item in enumerate(window):
+            lines.append(SHOP_ITEM.format(
+                index=int(result.get('page') or 0) * int(result.get('per_page') or 1) + offset + 1,
+                name=item.get('name') or item.get('key') or '卡包',
+                cards=item.get('cards') or 1,
+                price=item.get('price') or 0,
+                owned=item.get('owned') or 0,
+            ))
+        return lines
+    lines = [SHOP_BALANCE.format(balance=result.get('balance') or 0)]
+    window = result.get('window') or []
+    if not window:
+        lines.append(SHOP_EMPTY)
+        return lines
+    start = int(result.get('page') or 0) * int(result.get('per_page') or 1)
+    for offset, item in enumerate(window):
+        lines.append(SHOP_ITEM.format(
+            index=start + offset + 1,
+            name=item.get('name') or item.get('key') or '卡包',
+            cards=item.get('cards') or 1,
+            price=item.get('price') or 0,
+            owned=item.get('owned') or 0,
+        ))
+    lines.append(SHOP_PAGE.format(page=int(result.get('page') or 0) + 1,
+                                  pages=max(1, int(result.get('pages') or 1)),
+                                  total=int(result.get('total') or len(window))))
+    return lines
+
+
+def auction_lines(result: dict, now: float | None = None) -> list[str]:
+    """``/拍卖行`` 的文字内容（每条一行，带剩余时间）。"""
+    items = result.get('items') or []
+    if not items:
+        return [AUCTION_LIST_EMPTY]
+    lines = []
+    for item in items:
+        remain = item.get('remaining')
+        if remain is None and now is not None:
+            remain = max(0, int(item.get('ends_at') or 0) - int(now))
+        if item.get('top_bid'):
+            lines.append(AUCTION_LIST.format(
+                id=item.get('id'), name=item.get('name') or '卡牌',
+                start_price=item.get('start_price') or 0,
+                top_bid=item.get('top_bid') or 0,
+                bidder=_short_uid(item.get('top_bidder')),
+                remain=remain_text(remain),
+            ))
+        else:
+            lines.append(AUCTION_LIST_NO_BID.format(
+                id=item.get('id'), name=item.get('name') or '卡牌',
+                start_price=item.get('start_price') or 0,
+                remain=remain_text(remain),
+            ))
+    return lines
+
+
+def auction_mine_lines(result: dict) -> list[str]:
+    """``/我的拍卖`` 的文字内容。"""
+    items = result.get('items') or []
+    if not items:
+        return [AUCTION_MINE_EMPTY]
+    lines = []
+    for item in items:
+        lines.append(AUCTION_MINE_LINE.format(
+            id=item.get('id'), name=item.get('name') or '卡牌',
+            status=AUCTION_STATUS.get(str(item.get('status') or ''), '未知'),
+            start_price=item.get('start_price') or 0,
+            top_bid=item.get('top_bid') or '—',
+        ))
+    return lines
+
+
+def _short_uid(value) -> str:
+    """出价人显示成 ``尾号 3 位``，避免把整串 QQ 号贴在群里。"""
+    text = str(value or '').strip()
+    if len(text) <= 4:
+        return text or '匿名'
+    return '…' + text[-4:]

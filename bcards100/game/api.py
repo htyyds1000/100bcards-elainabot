@@ -41,6 +41,7 @@ handler 只调用本模块的函数，从不直接 import ``packs`` / ``market``
 
 from __future__ import annotations
 
+import asyncio
 import importlib
 import inspect
 import random
@@ -1319,3 +1320,352 @@ def prewarm() -> dict:
     except Exception as error:
         runtime.log.warning(f'引擎暖机失败: {error}')
         return {'ok': False, 'error': str(error), 'ms': int((time.time() - started) * 1000)}
+
+# ---------------------------------------------------------------------------
+# 商店：金币买卡包（原版市场 market 完全不动）
+#
+# 金币只有一本账：一律走框架 ``modules/economy``（:mod:`game.economy`）。
+# 没有经济模块时，商店与拍卖整体不可用：这里的函数返回 ``reason='no_economy'``，
+# handler 回"经济模块未加载，请联系管理员"，**不会**自己另记余额、也不会改存档。
+# 需要钱的动作都是 ``async``（框架模块是协程接口），异步里只做事件循环上的等待，
+# sqlite / 存档这类阻塞活在 ``asyncio.to_thread`` 里干。
+# ---------------------------------------------------------------------------
+
+
+def _economy():
+    """惰性拿金币适配层（``game.economy``）。"""
+    return module('economy')
+
+
+def _appid_of(appid='') -> str:
+    """``appid`` 兜底：没传就用 ``bot.yaml`` 里第一个机器人（后台任务没有事件）。"""
+    if appid:
+        return str(appid)
+    economy = _economy()
+    try:
+        return economy.default_appid() if economy is not None else ''
+    except Exception:
+        return ''
+
+
+def economy_ready() -> bool:
+    """框架经济模块是否可用（商店 / 拍卖据此决定能不能用）。"""
+    economy = _economy()
+    try:
+        return bool(economy is not None and economy.available())
+    except Exception:
+        return False
+
+
+async def _async_wallet(user_id, appid='') -> tuple[int | None, bool]:
+    """异步版余额查询（框架模块是协程接口）。"""
+    economy = _economy()
+    if economy is None or not economy_ready():
+        return None, False
+    try:
+        return int(await economy.get_balance(_appid_of(appid), user_id)), True
+    except Exception as error:
+        runtime.log.warning(f'查询金币余额失败: {error}')
+        return None, False
+
+
+async def shop_catalog(user_id, page: int = 0, per_page: int = 6, appid: str = '') -> dict:
+    """商店清单（含余额、分页与"能不能买"）。
+
+    返回 ``{'ok','available','balance','items','window','page','pages','total'}``；
+    每项是 ``{'key','name','shelf','tier','price','owned','cards','free_daily',
+    'available'}``。``available=False``（没有经济模块）时清单照样有价格，
+    但商店不可下单 —— 前端据此把按钮置灰。
+    """
+    shop = module('shop')
+    empty = {'items': [], 'window': [], 'page': 0, 'pages': 1, 'total': 0,
+             'balance': None, 'available': economy_ready()}
+    if shop is None:
+        return _pending(**empty)
+    try:
+        page_data = await asyncio.to_thread(shop.catalog_page, store.get_save(user_id),
+                                           page, per_page)
+    except Exception as error:
+        runtime.log.exception('读取商店清单失败')
+        return _failed(error, **empty)
+    balance, can_buy = await _async_wallet(user_id, appid)
+    result = {'ok': True, 'reason': None, 'detail': None, 'degraded': False,
+              'available': can_buy, 'balance': balance}
+    result.update(page_data)
+    return result
+
+
+async def shop_buy(user_id, pack_key, count=1, appid: str = '') -> dict:
+    """金币买卡包（扣币 + 存档加包，同一个用户锁里完成）。
+
+    返回 ``{'ok','reason','cost','price','balance','pack','kind','count'}``；
+    ``reason`` 可能是 ``'no_economy'``（没有经济模块，不动存档）、``'invalid'`` /
+    ``'unknown-pack'`` / ``'not-for-sale'`` / ``'insufficient'``（见 :func:`game.shop.buy`）。
+    """
+    shop = module('shop')
+    if shop is None:
+        return _pending(cost=0, price=0, balance=None, pack=None, kind=None, count=0)
+    if not economy_ready():
+        return {'ok': False, 'reason': 'no_economy', 'detail': None, 'degraded': False,
+                'cost': 0, 'price': 0, 'balance': None, 'pack': None, 'kind': None,
+                'count': 0}
+    uid = str(user_id or '').strip() or 'unknown'
+    with store.with_lock(uid):
+        save = store.get_save(uid)
+        try:
+            result = await shop.buy(save, uid, pack_key, count, appid=_appid_of(appid))
+        except Exception as error:
+            runtime.log.exception('购买卡包失败')
+            return _failed(error, cost=0, price=0, balance=None, pack=None,
+                           kind=None, count=0)
+        if result.get('ok'):
+            store.put_save(uid, save)
+    result.update({'detail': None, 'degraded': False})
+    return result
+
+
+def shop_price(pack_key) -> int:
+    """某个卡包的金币售价（配置优先、档位兜底；模块缺失时 0）。"""
+    shop = module('shop')
+    if shop is None:
+        return 0
+    try:
+        return int(shop.price_of(pack_key))
+    except Exception:
+        return 0
+
+
+async def wallet_balance(user_id, appid: str = '') -> int:
+    """余额（handler 直接展示用）；经济模块不可用时 ``-1``。"""
+    balance, can_buy = await _async_wallet(user_id, appid)
+    return balance if balance is not None else (-1 if not can_buy else 0)
+
+
+# ---------------------------------------------------------------------------
+# 拍卖行
+# ---------------------------------------------------------------------------
+
+
+def _card_brief(key) -> dict:
+    """卡键 → 展示用的 ``{'key','name','serial','tier'}``（查不到就给个占位）。"""
+    text = str(key or '')
+    person = _load_person_cached(text) if ':' in text else None
+    if not person:
+        return {'key': text, 'name': '未知卡牌', 'serial': '', 'tier': 0}
+    return {'key': text, 'name': person.get('name') or '？',
+            'serial': _serial_of(person), 'tier': int(person.get('tier') or 0)}
+
+
+def _decorate_auctions(rows) -> list[dict]:
+    """拍卖记录补上卡面信息（名称/编号/稀有度）。"""
+    items = []
+    for row in rows or []:
+        item = dict(row)
+        item.update(_card_brief(item.get('pack')))
+        item['key'] = item.get('pack')
+        items.append(item)
+    return items
+
+
+def auction_list(now=None, limit: int = 20) -> dict:
+    """拍卖行列表（还在竞价中的）。
+
+    返回 ``{'ok','items','count','min_step','fee_rate','available'}``；``items``
+    每项在拍卖记录之外还有 ``name`` / ``serial`` / ``tier`` / ``remaining`` / ``next_bid``。
+    """
+    auction = module('auction')
+    if auction is None:
+        return _pending(items=[], count=0, min_step=1, fee_rate=0.0, available=False)
+    try:
+        rows = auction.list_open(now, limit)
+    except Exception as error:
+        runtime.log.exception('读取拍卖行失败')
+        return _failed(error, items=[], count=0, min_step=1, fee_rate=0.0,
+                       available=economy_ready())
+    return {'ok': True, 'reason': None, 'detail': None, 'degraded': False,
+            'items': _decorate_auctions(rows), 'count': len(rows),
+            'min_step': auction.min_step(), 'fee_rate': auction.fee_rate(),
+            'available': economy_ready()}
+
+
+def auction_mine(user_id, now=None, limit: int = 20) -> dict:
+    """我挂过的拍卖（新的在前）。返回结构同 :func:`auction_list`。"""
+    auction = module('auction')
+    if auction is None:
+        return _pending(items=[], count=0, min_step=1, fee_rate=0.0, available=False)
+    try:
+        rows = auction.mine(user_id, limit, now=now)
+    except Exception as error:
+        runtime.log.exception('读取我的拍卖失败')
+        return _failed(error, items=[], count=0, min_step=1, fee_rate=0.0,
+                       available=economy_ready())
+    return {'ok': True, 'reason': None, 'detail': None, 'degraded': False,
+            'items': _decorate_auctions(rows), 'count': len(rows),
+            'min_step': auction.min_step(), 'fee_rate': auction.fee_rate(),
+            'available': economy_ready()}
+
+
+def auction_get(auction_id, now=None) -> dict:
+    """按 id 看一条拍卖（按钮 ``bc:auction:<id>`` 用）。
+
+    返回 ``{'ok','reason','item','min_step','fee_rate','available'}``；
+    找不到时 ``reason='not-found'``。
+    """
+    auction = module('auction')
+    if auction is None:
+        return _pending(item=None, min_step=1, fee_rate=0.0, available=False)
+    try:
+        row = auction.get(auction_id)
+    except Exception as error:
+        runtime.log.exception('读取拍卖详情失败')
+        return _failed(error, item=None, min_step=1, fee_rate=0.0,
+                       available=economy_ready())
+    if row is None:
+        return {'ok': False, 'reason': 'not-found', 'detail': None, 'degraded': False,
+                'item': None, 'min_step': auction.min_step(), 'fee_rate': auction.fee_rate(),
+                'available': economy_ready()}
+    item = _decorate_auctions([row])[0]
+    stamp = int(now if now is not None else time.time())
+    step = auction.min_step()
+    item['remaining'] = max(0, int(row['ends_at']) - stamp)
+    item['next_bid'] = (int(row['top_bid']) + step) if row['top_bid'] else int(row['start_price'])
+    return {'ok': True, 'reason': None, 'detail': None, 'degraded': False, 'item': item,
+            'min_step': step, 'fee_rate': auction.fee_rate(), 'available': economy_ready()}
+
+
+def auction_id_of(value):
+    """``/出价`` 的第一个参数 → 拍卖 id（纯数字当 id，卡牌编号当卡去找在拍的那条）。"""
+    text = str(value or '').strip()
+    if not text:
+        return None
+    if text.lstrip('#').isdigit():
+        return int(text.lstrip('#'))
+    auction = module('auction')
+    if auction is None:
+        return None
+    parsed = parse_card_query(text)
+    key = person_key_of(f'{parsed[0]}:{parsed[1]}') if parsed else None
+    if not key:
+        return None
+    try:
+        row = auction.open_of_card(key)
+    except Exception:
+        runtime.log.exception('按卡牌编号找拍卖失败')
+        return None
+    return int(row['id']) if row else None
+
+
+async def auction_create(user_id, seller, card, start_price, hours=None,
+                         appid: str = '') -> dict:
+    """把一张卡上架拍卖（卡立即锁进拍卖行）。
+
+    返回 ``{'ok','reason','id','card','start_price','ends_at','hours','name'}``；
+    ``reason`` 可能是 ``'no_economy'``（没有经济模块，卡不会锁）/ ``'invalid'`` /
+    ``'not-owned'`` / ``'locked'`` / ``'price'``。
+    """
+    auction = module('auction')
+    if auction is None:
+        return _pending(id=None, card=None, start_price=0, ends_at=0, hours=0)
+    if not economy_ready():
+        return {'ok': False, 'reason': 'no_economy', 'detail': None, 'degraded': False,
+                'id': None, 'card': None, 'start_price': 0, 'ends_at': 0, 'hours': 0}
+    uid = str(user_id or '').strip() or 'unknown'
+
+    def _work():
+        with store.with_lock(uid):
+            save = store.get_save(uid)
+            outcome = auction.create(save, seller, uid, card, start_price, hours)
+            if outcome.get('ok'):
+                store.put_save(uid, save)
+            return outcome
+
+    try:
+        result = await asyncio.to_thread(_work)
+    except Exception as error:
+        runtime.log.exception('上架拍卖失败')
+        return _failed(error, id=None, card=None, start_price=0, ends_at=0, hours=0)
+    result.update({'detail': None, 'degraded': False})
+    if result.get('card'):
+        result['name'] = _card_brief(result['card'])['name']
+    return result
+
+
+async def auction_bid(user_id, auction_id, amount, appid: str = '') -> dict:
+    """出价（金币当场冻结，余额不足直接拒绝）。
+
+    返回 ``{'ok','reason','id','amount','balance','min_bid','previous_bidder'}``；
+    ``reason`` 可能是 ``'no_economy'``（没有经济模块，不冻结）/ ``'not-found'`` /
+    ``'closed'`` / ``'expired'`` / ``'self'`` / ``'invalid'`` / ``'low'`` / ``'insufficient'``。
+    """
+    auction = module('auction')
+    if auction is None:
+        return _pending(id=None, amount=0, balance=None, min_bid=0, previous_bidder='')
+    if not economy_ready():
+        return {'ok': False, 'reason': 'no_economy', 'detail': None, 'degraded': False,
+                'id': None, 'amount': 0, 'balance': None, 'min_bid': 0,
+                'previous_bidder': ''}
+    target = auction_id
+    if not str(target or '').strip().lstrip('#').isdigit():
+        target = auction_id_of(target)
+        if target is None:
+            return {'ok': False, 'reason': 'not-found', 'detail': None, 'degraded': False,
+                    'id': None, 'amount': 0, 'balance': 0, 'min_bid': 0,
+                    'previous_bidder': ''}
+    auction_id = int(target)
+    try:
+        result = await auction.bid(None, user_id, auction_id, amount,
+                                   appid=_appid_of(appid))
+    except Exception as error:
+        runtime.log.exception('拍卖出价失败')
+        return _failed(error, id=None, amount=0, balance=None, min_bid=0,
+                       previous_bidder='')
+    result.update({'detail': None, 'degraded': False})
+    if result.get('ok'):
+        row = auction.get(auction_id) or {}
+        result['card'] = (row or {}).get('pack')
+        if result['card']:
+            result['name'] = _card_brief(result['card'])['name']
+    return result
+
+
+async def auction_settle(now=None, appid: str = '') -> dict:
+    """结算到期拍卖（后台任务每 60 秒调一次）。返回结构见 :func:`game.auction.settle`。"""
+    auction = module('auction')
+    if auction is None:
+        return _pending(settled=0, sold=[], unsold=[], fee_total=0)
+    try:
+        result = await auction.settle(now, appid=_appid_of(appid))
+    except Exception as error:
+        runtime.log.exception('拍卖结算失败')
+        return _failed(error, settled=0, sold=[], unsold=[], fee_total=0)
+    result.update({'reason': None, 'detail': None, 'degraded': False})
+    for item in result.get('sold') or []:
+        item.update(_card_brief(item.get('card')))
+    for item in result.get('unsold') or []:
+        item.update(_card_brief(item.get('card')))
+    return result
+
+
+def auction_close() -> None:
+    """插件卸载时关掉拍卖行的 sqlite 连接。"""
+    auction = module('auction')
+    if auction is None:
+        return
+    try:
+        auction.close()
+    except Exception:
+        runtime.log.exception('关闭拍卖行连接失败')
+
+
+def auction_stats() -> dict:
+    """拍卖行统计（``/设置`` 与后台诊断用）。"""
+    auction = module('auction')
+    if auction is None:
+        return {'open': 0, 'sold': 0, 'unsold': 0, 'error': 0, 'total': 0,
+                'fee_rate': 0.0, 'min_step': 1, 'hours': 24, 'economy': False}
+    try:
+        return auction.stats()
+    except Exception:
+        runtime.log.exception('读取拍卖行统计失败')
+        return {'open': 0, 'sold': 0, 'unsold': 0, 'error': 0, 'total': 0,
+                'fee_rate': 0.0, 'min_step': 1, 'hours': 24, 'economy': economy_ready()}

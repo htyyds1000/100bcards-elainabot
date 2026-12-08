@@ -279,6 +279,16 @@ python3 plugins/bcards100/tools/dev_run.py --btn "bc:draw"   # 模拟点按钮
 `/api/ext/...` 需要面板登录态，别指望用 curl 裸调；`preview` 还支持 `format=json`、
 `age=…`、`collect=…`、`count=10&seed=42`（批量随机出 10 张卡）。
 
+另外插件还自带**游戏网页**（原版页面 + `bridge.js`，登录与存档同步）：
+
+| 用途 | 地址 |
+| --- | --- |
+| 游戏网页 | `GET /bcards/`（原版 index.html，`bridge.js` 已内联） |
+| 桥接脚本 | `GET /bcards/bridge.js` |
+| 接口地址配置 | `GET /bcards/config.js`（同源留空；托管到 Pages 时填插件 https 域名） |
+
+想把这套网页**单独托管到 GitHub Pages**（跨域 + HTTPS + CORS）见 [§8](#8-把网页部署到-github-pages含-https-与-cors)。
+
 ---
 
 ## 5. 排错表
@@ -541,3 +551,202 @@ rm -rf <ElainaBot>/plugins/bcards100     # 连存档一起删
 - `render.card_width` / `render.share_width`：会被夹到 `320~1440`，超出范围的值按边界处理。
 - `gameplay.base_pack_size`：只影响**非名人包**；名人包在原版规则里只能是 1 张，插件强制 `:1`。
 - `gift.daily_limit`：按**自然日**（服务器本地时间的 `YYYY-MM-DD`）重置，不按 24 小时滚动。
+
+---
+
+## 8. 把网页部署到 GitHub Pages（含 HTTPS 与 CORS）
+
+插件里的游戏网页（原版「1000亿分之一」页面 + `bridge.js`）有两种摆法：
+
+| 摆法 | 玩家打开的地址 | `assets/web/config.js` | 插件侧还要做什么 |
+| --- | --- | --- | --- |
+| **同源**（默认，最省事） | `https://<插件域名>/bcards/` | `BCARDS_API_BASE` 留空 | 什么都不用做 |
+| **跨域**（GitHub Pages） | `https://<用户名>.github.io/<仓库>/` | 填插件 https 域名 | 接口上 HTTPS + 配 `web.allowed_origins` |
+
+本节只讲跨域那条路。**先说清楚为什么绕不开 HTTPS**：
+
+- Pages 的页面是 `https://`。浏览器不允许 https 页面请求 `http://` 接口（混合内容，直接拦掉，
+  控制台报 `Mixed Content: … was loaded over HTTPS, but requested an insecure XMLHttpRequest endpoint`）；
+- 跨站 cookie 必须是 `SameSite=None; Secure`，而 `Secure` 只能出现在 https 响应上。
+
+这两条是**浏览器硬限制**，不是插件配置问题——**https 页面 + http 接口永远不可能工作**。
+
+### 8.1 插件侧（一）：给接口域名上 HTTPS（nginx + certbot）
+
+假设框架的 HTTP 服务在 `127.0.0.1:5200`（`config/settings.yaml` 的 `server.port`），
+对外域名用 `bot.example.com`（换成你自己的）：
+
+```nginx
+# /etc/nginx/sites-available/bcards
+server {
+    listen 80;
+    server_name bot.example.com;
+    return 301 https://$host$request_uri;      # 先把 http 全部跳到 https
+}
+
+server {
+    listen 443 ssl http2;
+    server_name bot.example.com;
+
+    ssl_certificate     /etc/letsencrypt/live/bot.example.com/fullchain.pem;
+    ssl_certificate_key /etc/letsencrypt/live/bot.example.com/privkey.pem;
+
+    # 网页本体 7MB：必须开 gzip，否则每次打开都实打实下 7MB（压完约 1.4MB）
+    gzip on;
+    gzip_comp_level 5;
+    gzip_min_length 1024;
+    gzip_types text/html application/javascript text/css application/json image/svg+xml;
+
+    client_max_body_size 32m;                  # 写存档的 POST /state，别被默认 1m 卡住
+
+    location / {
+        proxy_pass http://127.0.0.1:5200;
+        proxy_http_version 1.1;
+        proxy_set_header Host $host;           # 插件靠 Host 判断同源/跨源 cookie
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+        proxy_read_timeout 120s;
+    }
+}
+```
+
+```bash
+sudo ln -s /etc/nginx/sites-available/bcards /etc/nginx/sites-enabled/bcards
+sudo apt install -y nginx certbot python3-certbot-nginx        # Debian/Ubuntu
+sudo nginx -t && sudo systemctl reload nginx
+sudo certbot --nginx -d bot.example.com                        # 自动签发并把证书写进上面的 server 块
+sudo certbot renew --dry-run                                   # 确认能自动续期
+```
+
+证书就绪后先自测一句，确认 https 与页面都在：
+
+```bash
+curl -s -o /dev/null -w '%{http_code}\n' https://bot.example.com/bcards/     # 期望 200
+```
+
+> `proxy_set_header Host $host` 不要省：插件用 `Origin` 的 host 与 `Host` 头比对，
+> 决定 token cookie 用 `SameSite=None; Secure`（跨站）还是 `SameSite=Lax`（同站）。
+
+### 8.2 插件侧（二）：把 Pages 的源写进白名单
+
+编辑 `plugins/bcards100/data/config.yaml`（没有 `web:` 这一节就自己加）：
+
+```yaml
+web:
+  allowed_origins:
+    - https://htyyds1000.github.io
+```
+
+要点：
+
+- 填的是**源**（origin）＝`协议://主机[:端口]`，**不带**仓库路径，**不带**结尾斜杠；
+  这样 `https://htyyds1000.github.io/100bcards/` 这个页面就命中了（源不含路径）。
+- 精确匹配，不做通配；多套部署（比如 Pages 用户名不同）就写多行。
+- 插件配置有 3 秒缓存，改完等几秒即可；想立刻生效就重启框架。
+- 这一项**不影响同源部署**：不写 = 空列表 = 一个 CORS 头都不回，行为与以前完全一样。
+
+改完用 curl 验一次预检（这一段就是"配置生效了没有"的判据）：
+
+```bash
+curl -s -X OPTIONS -H 'Origin: https://htyyds1000.github.io' \
+     -H 'Access-Control-Request-Method: POST' -i \
+     https://bot.example.com/api/ext/bcards100/state | head -12
+```
+
+期望看到：
+
+```
+HTTP/1.1 204 No Content
+Access-Control-Allow-Origin: https://htyyds1000.github.io
+Access-Control-Allow-Credentials: true
+Access-Control-Allow-Methods: GET, POST, OPTIONS
+Access-Control-Allow-Headers: Content-Type
+Access-Control-Max-Age: 600
+Vary: Origin, Access-Control-Request-Method, Access-Control-Request-Headers
+```
+
+白名单没配（或写错成带斜杠/带路径）时这里是 **403**，而且不带任何 `Access-Control-*` 头——
+浏览器随后会报 `blocked by CORS policy`。
+
+### 8.3 Pages 侧：把网页推上去
+
+需要三个文件，**必须同级**（`index.html` 里是 `<script src="config.js">`，相对路径）：
+
+```bash
+ls <ElainaBot>/plugins/bcards100/assets/web/
+#   bridge.js   config.js   index.html
+```
+
+`index.html` 是 `tools/build_site.py` 合成好的那份（原版页面 + 内联 `bridge.js`），
+不用改也不用重新合成。新建仓库后：
+
+```bash
+cd /tmp && rm -rf bcards-pages && mkdir bcards-pages && cd bcards-pages
+git init -b main
+cp <ElainaBot>/plugins/bcards100/assets/web/{index.html,bridge.js,config.js} .
+git add . && git commit -m "1000亿分之一 网页端"
+git remote add origin git@github.com:<用户名>/<仓库>.git
+git push -u origin main
+```
+
+然后：
+
+1. 仓库 **Settings → Pages**；
+2. **Source** 选 `Deploy from a branch`；
+3. **Branch** 选 `main` + `/ (root)`（想放 `docs/` 就选 `/docs`，那就把三个文件放进 `docs/`）→ **Save**；
+4. 等 1~2 分钟，页面地址是 `https://<用户名>.github.io/<仓库>/`。
+
+体积不是问题（GitHub 单文件上限 100MB，仓库建议 <1GB）；Pages 走 gzip + CDN，首屏约 1.4MB。
+
+### 8.4 改 `config.js`：把接口地址指向插件
+
+`config.js` 是**故意不内联**的小文件，改它不用重建 7MB 页面：
+
+```js
+// 跨域部署（Pages）：填插件域名，只填 协议 + 域名 [+ 端口]，不带路径、结尾不要加 /
+window.BCARDS_API_BASE = 'https://bot.example.com';
+```
+
+```js
+// 同源部署（插件自己发 /bcards/）：留空
+window.BCARDS_API_BASE = '';
+```
+
+改完 `git commit && git push`，Pages 一分钟内生效，浏览器强刷一次（`Ctrl/⌘ + Shift + R`）。
+
+### 8.5 验收（浏览器里走一遍）
+
+1. 打开 Pages 地址 → 先看到「用 QQ 登录」浮层（既不是白屏，也不是能直接玩的原版界面）；
+2. 点「获取登录码」→ 出现 6 位码 → 在 QQ 里给机器人发 `/登录 <码>`；
+3. 网页自动刷新进入游戏，右下角小圆点是**绿色**；打开图鉴确认这就是机器人那边的存档；
+4. 在网页里随便改点东西，开发者工具 Network 里应看到
+   `POST /api/ext/bcards100/state` → `200`，响应 `revision` +1；
+5. 页面右上角**不再有** ⓘ（说明）与 📄（存档数据）两个入口（bridge 已隐藏，见 §8.6）。
+
+排错表：
+
+| 现象 | 原因 | 解决 |
+| --- | --- | --- |
+| 浮层一直停在「正在同步存档…」 | 接口没上 HTTPS，或域名解析/证书不对 | 控制台看 `Mixed Content`；按 §8.1 上 https |
+| 控制台 `blocked by CORS policy` | `web.allowed_origins` 没配，或写成了带路径/带斜杠 | 按 §8.2 配好，用那条 `curl -X OPTIONS` 验 |
+| 预检 204 但登录后仍"未登录" | 接口是 http（`Secure` cookie 被丢），或浏览器拦了第三方 cookie | 上 HTTPS；Safari 见 §8.6 |
+| 登录码页面报「获取登录码失败」 | 反向代理没转发 `/api/ext/bcards100/` | 检查 nginx `location` 是否把整个站点都 proxy_pass 了 |
+| 页面能开但一进去就白屏 | 浏览器缓存里的旧 `index.html`（含旧 `bridge.js`） | 强刷一次；`/bcards/` 带 ETag，页面内容一变就会自动失效 |
+| 提示「需要在 config.js 里把 BCARDS_API_BASE 填成插件的 https 域名」 | Pages 上 `config.js` 还是空的 | 按 §8.4 改并 push |
+
+### 8.6 已知边界（不是 bug）
+
+- **跨域首屏会多一次页面加载**。同源时 bridge 能在 `<head>` 里用同步 XHR 把存档读回来，
+  原版脚本才启动；跨域时浏览器可能直接拦掉同步跨域 XHR，于是退化成两段式：
+  先异步取存档写进 `localStorage` 镜像 → 自动 `reload` 一次 → 第二次加载原版正常启动。
+  第二次基本走浏览器缓存，但**第一屏会多一个"正在同步存档"的提示**。数据安全优先，不做取舍。
+- **Safari / iOS 的第三方 cookie**：`github.io` 页面访问 `bot.example.com` 属于跨站 cookie，
+  Safari 的 ITP 默认拦截第三方 cookie（Chrome/Edge/Firefox 目前仍放行 `SameSite=None; Secure`，
+  但用户手动开「阻止第三方 cookie」时一样会失败）。iOS 上建议直接用插件自己发的同源页面
+  `https://bot.example.com/bcards/`；或者把 Pages 绑到同一主域的子域（如 `pages.example.com`
+  用 CNAME 指到 Pages）——那就变回**同站**，cookie 不再受第三方限制（此时 `config.js` 仍填插件域名）。
+- **「说明」「存档数据」两个入口已被隐藏**：`#aboutButton`（右上角 ⓘ）与 `#dataButton`（📄，
+  导出/导入/清除存档）由 `bridge.js` 注入 CSS + 把节点挪进隐藏容器搞定，原版 7MB 页面一个字没改。
+  存档只有服务端一份，导出/导入只会在客户端造出第二份数据。
+- **登录仍是单会话**：同一账号后登录的 token 会让先登录的立刻 401（这是设计，不是并发 bug）。

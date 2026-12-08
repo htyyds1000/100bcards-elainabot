@@ -14,7 +14,7 @@ from core.message.event import INTERACTION_CREATE
 from core.plugin.decorators import handler
 
 from .. import runtime
-from . import buttons, commands, texts
+from . import auction, buttons, commands, shop as shop_handlers, texts
 
 
 async def _dispatch(event, action: str) -> None:
@@ -67,6 +67,20 @@ async def _dispatch(event, action: str) -> None:
         return await commands.act_toggle_setting(event, ':'.join(args))
     if head == 'reset':
         return await commands.act_reset(event)
+    if head == 'shop':
+        # bc:shop[:页]：商店页（按钮里的页码是 0 起，直接用）
+        page = int(args[0]) if args and str(args[0]).isdigit() else 0
+        return await shop_handlers.act_shop(event, page)
+    if head == 'buy':
+        # bc:buy:<kind>：买 1 个
+        return await shop_handlers.act_buy(event, args[0] if args else '', 1)
+    if head == 'auction':
+        # bc:auction[:<id>]：拍卖详情
+        return await auction.on_auction_button(event, args[0] if args else None)
+    if head == 'auctions':
+        return await auction.act_auctions(event)
+    if head == 'auctions_mine':
+        return await auction.act_mine(event)
     runtime.log.warning(f'未识别的按钮数据: {action}')
     await event.reply(texts.INVALID_INPUT, buttons=buttons.main_menu())
 
