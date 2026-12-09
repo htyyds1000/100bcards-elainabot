@@ -1,0 +1,1038 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="theme-color" content="#0b0b13">
+<meta name="robots" content="noindex">
+<title>1000亿分之一 · 金币商店 / 拍卖行</title>
+<!--
+  1000亿分之一 · 金币商店 + 拍卖行（独立页，纯原生 HTML/CSS/JS，无第三方库）
+
+  * 登录态：读 localStorage['bcards_token']（由游戏页 bridge.js 从 /登录 链接的 #token= 存进去）；
+    直接带 #token= 打开本页也认（会存进 localStorage 并把 hash 抹掉）。
+  * 接口：<页面同目录>/../api/ext/bcards100/web/*，前缀由 config.js 的
+    window.BCARDS_API_BASE 决定（同源部署留空 → 相对路径；GitHub Pages 上填插件 https 域名）。
+    config.js 缺失也不影响：退化成同源相对路径。
+  * 读接口用 ?token=，写接口用 Authorization: Bearer —— 与游戏页 bridge.js 一致，
+    不依赖第三方 cookie（iOS Safari 会拦）。
+  * 手机优先：单列布局、按钮 ≥40px、不横向滚动。
+-->
+<style>
+  *, *::before, *::after { box-sizing: border-box; }
+  html, body { margin: 0; padding: 0; }
+  body {
+    background: #0b0b13; color: #e8e6f0; min-height: 100vh;
+    font: 15px/1.6 -apple-system, BlinkMacSystemFont, "PingFang SC", "Microsoft YaHei", sans-serif;
+    -webkit-text-size-adjust: 100%; overflow-x: hidden;
+  }
+  a { color: #8fc5ff; text-decoration: none; }
+  button, input, select { font: inherit; color: inherit; }
+  .wrap { max-width: 720px; margin: 0 auto; padding: 0 12px 96px; }
+
+  /* ---- 顶部 ---- */
+  .topbar {
+    position: sticky; top: 0; z-index: 20; background: #0e0e18;
+    border-bottom: 1px solid #23233a;
+    padding: 10px 12px calc(10px) 12px;
+  }
+  .topbar-inner { max-width: 720px; margin: 0 auto; display: flex; align-items: center; gap: 8px; }
+  .back {
+    flex: 0 0 auto; display: inline-flex; align-items: center; min-height: 40px;
+    padding: 0 12px; border-radius: 10px; background: #191926; border: 1px solid #2f2f47;
+    color: #cfcbe4; font-size: 14px; white-space: nowrap;
+  }
+  .back:active { background: #22223a; }
+  .title { flex: 1 1 auto; min-width: 0; font-size: 16px; font-weight: 700; margin: 0;
+    text-align: center; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .wallet {
+    flex: 0 0 auto; min-height: 40px; display: inline-flex; align-items: center;
+    padding: 0 10px; border-radius: 10px; background: #2a2110; border: 1px solid #4a3a12;
+    color: #ffd66b; font-size: 14px; font-variant-numeric: tabular-nums; white-space: nowrap;
+  }
+  .wallet.unknown { color: #9a97ad; background: #191926; border-color: #2f2f47; }
+
+  /* ---- Tab ---- */
+  .tabs { display: flex; gap: 8px; margin: 12px 0; }
+  .tab {
+    flex: 1 1 0; min-width: 0; min-height: 44px; border-radius: 12px; cursor: pointer;
+    background: #16161f; border: 1px solid #2a2a3d; color: #a9a3c2; font-size: 14px;
+    display: inline-flex; align-items: center; justify-content: center; gap: 6px;
+  }
+  .tab.on { background: #24213a; border-color: #4a4270; color: #fff; font-weight: 700; }
+
+  /* ---- 通用块 ---- */
+  .pane { display: none; }
+  .pane.on { display: block; }
+  .section { margin: 0 0 18px; }
+  .section-head { display: flex; align-items: center; justify-content: space-between;
+    gap: 8px; margin: 0 0 8px; }
+  .section-head h2 { font-size: 14px; margin: 0; color: #cfcbe4; letter-spacing: .02em; }
+  .section-head .hint { font-size: 12px; color: #7d7a92; }
+  .card { background: #12121c; border: 1px solid #26263a; border-radius: 14px;
+    padding: 12px; margin: 0 0 10px; }
+  .row { display: flex; align-items: center; gap: 8px; }
+  .row + .row { margin-top: 8px; }
+  .grow { flex: 1 1 auto; min-width: 0; }
+  .ellipsis { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .name { font-size: 15px; font-weight: 700; }
+  .meta { color: #8d8aa3; font-size: 12.5px; margin-top: 4px; }
+  .price { color: #ffd66b; font-size: 15px; font-weight: 700;
+    font-variant-numeric: tabular-nums; white-space: nowrap; }
+  .sheet { display: inline-block; font-size: 11px; padding: 1px 6px; border-radius: 6px;
+    background: #1e2a1f; border: 1px solid #2f4632; color: #9fe6b4; margin-left: 6px; }
+  .sheet.blue { background: #16233a; border-color: #2a4468; color: #9cc3ff; }
+  .sheet.purple { background: #241a38; border-color: #45306b; color: #d3b3ff; }
+  .sheet.gold { background: #2a2110; border-color: #4a3a12; color: #ffd66b; }
+  .tag { display: inline-block; font-size: 11px; padding: 1px 6px; border-radius: 6px;
+    background: #2a1c2c; border: 1px solid #4a2f4d; color: #f0b6e4; margin-left: 6px; }
+  .tag.ok { background: #16301f; border-color: #2c5a37; color: #9fe6b4; }
+  .tag.bad { background: #33202a; border-color: #5c2f3f; color: #ffb3c4; }
+
+  /* ---- 按钮 ---- */
+  .btn {
+    min-height: 40px; padding: 0 14px; border-radius: 10px; cursor: pointer;
+    background: #3a2f6b; border: 1px solid #52459a; color: #fff; font-size: 14px;
+    display: inline-flex; align-items: center; justify-content: center; white-space: nowrap;
+  }
+  .btn:active { background: #463a7f; }
+  .btn.ghost { background: #191926; border-color: #2f2f47; color: #cfcbe4; }
+  .btn.wide { width: 100%; min-height: 46px; font-size: 15px; }
+  .btn[disabled] { opacity: .5; cursor: not-allowed; }
+  .btn.sm { min-height: 36px; padding: 0 10px; font-size: 13px; }
+
+  /* ---- 表单 ---- */
+  .field { margin: 0 0 10px; }
+  .field label { display: block; font-size: 12.5px; color: #8d8aa3; margin-bottom: 5px; }
+  .input, .select {
+    width: 100%; min-height: 42px; padding: 0 10px; border-radius: 10px;
+    background: #0f0f18; border: 1px solid #2c2c42; color: #e8e6f0; font-size: 15px;
+    -webkit-appearance: none; appearance: none;
+  }
+  .select { background-image: none; }
+  .input:focus, .select:focus { outline: none; border-color: #52459a; }
+  .inline-form { display: flex; gap: 8px; align-items: center; }
+  .inline-form .input { flex: 1 1 auto; min-width: 0; }
+
+  /* ---- 提示 ---- */
+  .notice {
+    display: none; background: #2a1116; border: 1px solid #5c2634; color: #ffc3cf;
+    border-radius: 12px; padding: 10px 12px; margin: 0 0 12px; font-size: 13.5px;
+    word-break: break-word;
+  }
+  .notice.on { display: block; }
+  .notice .close { float: right; margin-left: 8px; color: #ff9db3; cursor: pointer;
+    background: none; border: 0; font-size: 14px; min-height: 24px; }
+  .banner { background: #2a2110; border: 1px solid #4a3a12; color: #ffd66b;
+    border-radius: 12px; padding: 10px 12px; margin: 0 0 12px; font-size: 13.5px; }
+
+  /* ---- 空态 / 骨架 ---- */
+  .empty { color: #7d7a92; font-size: 13.5px; text-align: center; padding: 22px 8px;
+    border: 1px dashed #2a2a3d; border-radius: 14px; }
+
+  /* ---- 全屏登录提示 ---- */
+  .gate { position: fixed; inset: 0; z-index: 60; background: #0b0b13;
+    display: none; align-items: center; justify-content: center; padding: 22px; }
+  .gate.on { display: flex; }
+  .gate .box { width: 100%; max-width: 380px; background: #12121c; border: 1px solid #2b2b40;
+    border-radius: 16px; padding: 24px 20px; text-align: center;
+    box-shadow: 0 20px 60px rgba(0,0,0,.55); }
+  .gate h2 { font-size: 18px; margin: 0 0 10px; }
+  .gate p { margin: 0 0 8px; color: #a9a7bd; font-size: 14px; word-break: break-word; }
+  .gate .tip { color: #6f6d85; font-size: 12px; }
+
+  /* ---- 结果弹窗 ---- */
+  .modal { position: fixed; inset: 0; z-index: 70; background: rgba(4,4,10,.72);
+    display: none; align-items: center; justify-content: center; padding: 22px; }
+  .modal.on { display: flex; }
+  .modal .box { width: 100%; max-width: 380px; background: #12121c; border: 1px solid #2b2b40;
+    border-radius: 16px; padding: 20px; box-shadow: 0 20px 60px rgba(0,0,0,.6); }
+  .modal h3 { margin: 0 0 10px; font-size: 17px; }
+  .modal p { margin: 0 0 14px; color: #cfcbe4; font-size: 14.5px; word-break: break-word;
+    white-space: pre-wrap; }
+
+  /* ---- toast ---- */
+  #toast { position: fixed; left: 50%; bottom: 22px; transform: translateX(-50%);
+    z-index: 80; max-width: 88%; padding: 10px 16px; border-radius: 12px;
+    background: #1d1d2b; border: 1px solid #33334d; color: #f0eef7; font-size: 13.5px;
+    display: none; word-break: break-word; }
+
+  .kv { display: flex; gap: 8px; font-size: 13px; color: #a9a7bd; }
+  .kv b { color: #ffd66b; font-variant-numeric: tabular-nums; font-weight: 700; }
+  .bid-row { display: flex; gap: 8px; margin-top: 10px; }
+  .bid-row .input { flex: 1 1 auto; min-width: 0; }
+
+  /* ---- 上架选卡：可滚动的单选列表 + 翻页 + "已选" ---- */
+  .coll-list { max-height: 44vh; overflow-y: auto; -webkit-overflow-scrolling: touch;
+    border: 1px solid #2c2c42; border-radius: 10px; background: #0f0f18; }
+  .coll-list .empty { border: 0; padding: 16px 8px; }
+  .pick { display: flex; align-items: center; gap: 10px; min-height: 46px;
+    padding: 8px 10px; border-bottom: 1px solid #1c1c2b; cursor: pointer; }
+  .pick:last-child { border-bottom: 0; }
+  .pick.on { background: #24213a; }
+  .pick input[type="radio"] { flex: 0 0 auto; width: 18px; height: 18px;
+    accent-color: #7c6bd8; margin: 0; }
+  .pick .info { flex: 1 1 auto; min-width: 0; }
+  .pick .nm { font-size: 14px; font-weight: 700; white-space: nowrap; overflow: hidden;
+    text-overflow: ellipsis; }
+  .pick .sub { font-size: 12px; color: #8d8aa3; white-space: nowrap; overflow: hidden;
+    text-overflow: ellipsis; }
+  .pick .sc { flex: 0 0 auto; font-size: 12.5px; color: #ffd66b;
+    font-variant-numeric: tabular-nums; }
+  .pager { display: flex; align-items: center; justify-content: space-between;
+    gap: 8px; margin-top: 8px; }
+  .picked { margin: 10px 0; padding: 10px 12px; border-radius: 10px; background: #16162a;
+    border: 1px solid #2f2f47; font-size: 13.5px; color: #cfcbe4; word-break: break-word; }
+  .picked b { color: #fff; }
+</style>
+</head>
+<body>
+<div class="topbar">
+  <div class="topbar-inner">
+    <a class="back" id="backLink" href="./">‹ 游戏</a>
+    <h1 class="title">金币商店 / 拍卖行</h1>
+    <div class="wallet unknown" id="wallet">-- 金币</div>
+  </div>
+</div>
+
+<div class="wrap">
+  <nav class="tabs">
+    <button class="tab on" type="button" data-tab="shop">🏪 卡包商店</button>
+    <button class="tab" type="button" data-tab="auction">🔨 拍卖行</button>
+  </nav>
+
+  <div class="notice" id="notice">
+    <button class="close" type="button" id="noticeClose">✕</button>
+    <span id="noticeText"></span>
+  </div>
+
+  <!-- ================= 卡包商店 ================= -->
+  <section class="pane on" id="pane-shop">
+    <div id="shopBanner"></div>
+    <div class="section">
+      <div class="section-head">
+        <h2>金币买卡包</h2>
+        <span class="hint" id="shopHint">加载中…</span>
+      </div>
+      <div id="shopList"></div>
+    </div>
+  </section>
+
+  <!-- ================= 拍卖行 ================= -->
+  <section class="pane" id="pane-auction">
+    <div id="auctionBanner"></div>
+
+    <!-- 可上架 -->
+    <div class="section">
+      <div class="section-head">
+        <h2>可上架</h2>
+        <span class="hint" id="collHint">从我的收藏里选一张</span>
+      </div>
+      <div class="card">
+        <div class="field">
+          <label for="collQ">搜索我的收藏（名字 / 编号）</label>
+          <div class="inline-form">
+            <input class="input" id="collQ" type="search" placeholder="例如 伊姆霍特普 或 329"
+                   autocomplete="off">
+            <button class="btn ghost sm" type="button" id="collSearch">搜索</button>
+          </div>
+        </div>
+        <div class="field">
+          <label>选一张卡（单选）</label>
+          <div class="coll-list" id="collList">
+            <div class="empty">加载收藏…</div>
+          </div>
+          <div class="pager">
+            <button class="btn ghost sm" type="button" id="collPrev">‹ 上一页</button>
+            <span class="hint" id="collPage">- / -</span>
+            <button class="btn ghost sm" type="button" id="collNext">下一页 ›</button>
+          </div>
+        </div>
+        <div class="picked" id="collPicked">还没选卡：在上面点一张要卖的卡</div>
+        <div class="field">
+          <label for="startPrice">起拍价（金币，≥1）</label>
+          <input class="input" id="startPrice" type="number" inputmode="numeric"
+                 min="1" step="1" placeholder="例如 100" value="100">
+        </div>
+        <div class="field">
+          <label for="hours">拍卖时长</label>
+          <select class="select" id="hours">
+            <option value="1">1 小时</option>
+            <option value="6">6 小时</option>
+            <option value="12">12 小时</option>
+            <option value="24" selected>24 小时</option>
+            <option value="72">72 小时</option>
+          </select>
+        </div>
+        <button class="btn wide" type="button" id="createBtn">上架</button>
+      </div>
+    </div>
+
+    <!-- 进行中 -->
+    <div class="section">
+      <div class="section-head">
+        <h2>进行中</h2>
+        <span class="hint" id="openHint">加载中…</span>
+      </div>
+      <div id="openList"></div>
+    </div>
+
+    <!-- 我的拍卖 -->
+    <div class="section">
+      <div class="section-head">
+        <h2>我的拍卖</h2>
+        <span class="hint" id="mineHint"></span>
+      </div>
+      <div id="mineList"></div>
+    </div>
+  </section>
+</div>
+
+<div class="gate" id="gate">
+  <div class="box">
+    <h2>还没有登录</h2>
+    <p>请先在 QQ 里给机器人发 <b>/登录</b>，再点它回复的那条链接进来。</p>
+    <p class="tip">直接打开这个页面（或链接已失效）是进不去的：登录凭证只在
+      <code>#token=</code> 那条链接里。</p>
+    <button class="btn wide" type="button" id="gateBack" style="margin-top:14px">返回游戏</button>
+  </div>
+</div>
+
+<div class="modal" id="modal">
+  <div class="box">
+    <h3 id="modalTitle">结果</h3>
+    <p id="modalText"></p>
+    <button class="btn wide" type="button" id="modalClose">知道了</button>
+  </div>
+</div>
+
+<div id="toast"></div>
+
+<!-- 接口地址配置（跨域部署时由 publish_pages.sh 生成；缺失时按同源相对路径处理） -->
+<script src="config.js"></script>
+<script>
+(function () {
+  'use strict';
+
+  // -------------------------------------------------------------------------
+  // 配置 / 状态
+  // -------------------------------------------------------------------------
+  var TOKEN_KEY = 'bcards_token';
+  var API_BASE = String(window.BCARDS_API_BASE || '').replace(/\/+$/, '');
+  var API = API_BASE + '/api/ext/bcards100/web';
+  // config.js 的注释里可能带站点地址，这里只用来提示"去哪拿链接"
+  var SITE_URL = String(window.BCARDS_SITE_URL || '');
+
+  var SHELF_LABEL = { normal: '普通', blue: '稀有', purple: '高级', gold: '黄金' };
+  var TIER_LABEL = ['N', 'R', 'SR', 'SSR', 'UR'];
+  // 服务端已经把 reason 换成中文了；这张表是兜底（字段缺 error 时用）
+  var REASON_TEXT = {
+    'no_economy': '经济模块未加载，商店与拍卖暂不可用（请联系管理员）',
+    'insufficient': '金币不够',
+    'not-owned': '这张卡不在你的收藏里',
+    'locked': '这张卡正在拍卖',
+    'self': '不能对自己的拍卖出价',
+    'low': '出价太低了',
+    'closed': '这个拍卖已经结束了',
+    'expired': '这个拍卖已经到期，正在结算',
+    'not-found': '没有这个拍卖（可能已经结算）',
+    'invalid': '输入不合法',
+    'not-for-sale': '这个卡包不在商店卖',
+    'unknown-pack': '没有这个卡包',
+    'too-fast': '操作太频繁了，稍后再试',
+    'pending': '功能还在接入中',
+    'error': '出了点小问题'
+  };
+  var EMPTY_HINT = '请先在 QQ 里发 /登录 获取链接';
+
+  var S = {
+    tab: 'shop',
+    token: '',
+    balance: null,
+    shop: { available: true, items: [], loaded: false },
+    auction: { available: true, open: [], mine: [], loaded: false, minStep: 1 },
+    collection: { items: [], page: 0, pages: 1, total: 0, q: '', loaded: false, picked: null },
+    clock: null
+  };
+
+  function $(id) { return document.getElementById(id); }
+  function esc(text) {
+    return String(text == null ? '' : text).replace(/[&<>"']/g, function (ch) {
+      return { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[ch];
+    });
+  }
+  function fmt(n) {
+    var value = Number(n);
+    if (!isFinite(value)) { return '0'; }
+    return String(Math.round(value));
+  }
+
+  // -------------------------------------------------------------------------
+  // token：localStorage 优先；带 #token= 打开也认（与游戏页 bridge.js 一致）
+  // -------------------------------------------------------------------------
+  function readToken() {
+    var hash = '';
+    try { hash = String(window.location.hash || ''); } catch (e) { hash = ''; }
+    if (hash.indexOf('#token=') === 0) {
+      var incoming = '';
+      try { incoming = String(decodeURIComponent(hash.slice(7).split('&')[0]) || '').trim(); }
+      catch (e2) { incoming = String(hash.slice(7).split('&')[0] || '').trim(); }
+      if (incoming) {
+        try { window.localStorage.setItem(TOKEN_KEY, incoming); } catch (e3) { /* 隐私模式 */ }
+        try {   // hash 里有凭证：立刻从地址栏抹掉（不进历史、不发 Referer）
+          var href = String(window.location.href || '');
+          var cut = href.indexOf('#');
+          if (cut > 0 && window.history && window.history.replaceState) {
+            window.history.replaceState(null, document.title, href.slice(0, cut));
+          }
+        } catch (e4) { /* 忽略 */ }
+        return incoming;
+      }
+    }
+    try { return String(window.localStorage.getItem(TOKEN_KEY) || '').trim(); }
+    catch (e5) { return ''; }
+  }
+
+  // -------------------------------------------------------------------------
+  // 网络：读接口 ?token=，写接口 Authorization: Bearer
+  // -------------------------------------------------------------------------
+  function request(method, url, body) {
+    return new Promise(function (resolve) {
+      var xhr = new XMLHttpRequest();
+      var done = false;
+      function finish(status, text, netError) {
+        if (done) { return; }
+        done = true;
+        var data = null;
+        try { data = JSON.parse(text || 'null'); } catch (e) { data = null; }
+        resolve({ status: status, data: data, net: !!netError });
+      }
+      try {
+        xhr.open(method, url, true);
+        if (S.token) { xhr.setRequestHeader('Authorization', 'Bearer ' + S.token); }
+        if (body) { xhr.setRequestHeader('Content-Type', 'application/json'); }
+        xhr.onload = function () { finish(xhr.status, xhr.responseText, false); };
+        xhr.onerror = xhr.ontimeout = function () { finish(0, '', true); };
+        xhr.send(body || null);
+      } catch (e) { finish(0, '', true); }
+    });
+  }
+
+  function getUrl(path, params) {
+    var query = 'token=' + encodeURIComponent(S.token);
+    if (params) { query += '&' + params; }
+    return API + path + '?' + query;
+  }
+
+  function apiGet(path, params) { return request('GET', getUrl(path, params), null); }
+
+  function apiPost(path, payload) {
+    return request('POST', API + path, JSON.stringify(payload || {}));
+  }
+
+  /** 把一次失败响应变成一句中文（永远是具体原因，绝不静默）。 */
+  function reasonOf(res) {
+    if (res.net) {
+      return '连不上服务器：检查网络，或者接口域名没开 HTTPS（页面是 https 时必须用 https 接口）。';
+    }
+    var data = res.data || {};
+    if (res.status === 401) {
+      return '登录已失效：回 QQ 私聊机器人发 /登录，点新链接进来（一次只有最新一条有效）。';
+    }
+    if (res.status === 503 && data.reason === 'disabled') {
+      return '插件已关闭，网页暂不可用（请联系管理员）。';
+    }
+    if (res.status === 403) {
+      return '这个来源不在接口白名单里（请在插件配置 web.allowed_origins 加上本站的源）。';
+    }
+    if (data.error) { return String(data.error); }
+    if (data.reason && REASON_TEXT[data.reason]) { return REASON_TEXT[data.reason]; }
+    if (data.reason) { return '操作失败（' + data.reason + '）'; }
+    return '服务器返回 HTTP ' + res.status + '，稍后再试。';
+  }
+
+  // -------------------------------------------------------------------------
+  // 小 UI：提示条 / toast / 弹窗
+  // -------------------------------------------------------------------------
+  function showNotice(text) {
+    $('noticeText').textContent = text || '';
+    $('notice').className = text ? 'notice on' : 'notice';
+  }
+  function hideNotice() { showNotice(''); }
+
+  var toastTimer = null;
+  function toast(text) {
+    var node = $('toast');
+    node.textContent = text;
+    node.style.display = 'block';
+    if (toastTimer) { clearTimeout(toastTimer); }
+    toastTimer = setTimeout(function () { node.style.display = 'none'; }, 2600);
+  }
+
+  function showModal(title, text) {
+    $('modalTitle').textContent = title || '结果';
+    $('modalText').textContent = text || '';
+    $('modal').className = 'modal on';
+  }
+  function hideModal() { $('modal').className = 'modal'; }
+
+  function renderWallet() {
+    var node = $('wallet');
+    if (typeof S.balance === 'number') {
+      node.className = 'wallet';
+      node.textContent = '💰 ' + fmt(S.balance);
+    } else {
+      node.className = 'wallet unknown';
+      node.textContent = '💰 --';
+    }
+  }
+
+  function economyBanner() {
+    return '<div class="banner">❌ 经济模块未加载：商店与拍卖暂不可用，请联系管理员'
+      + '（卡包清单与价格还能看，但买不了、也挂不了拍卖）。</div>';
+  }
+
+  // -------------------------------------------------------------------------
+  // Tab 切换
+  // -------------------------------------------------------------------------
+  function switchTab(name) {
+    S.tab = name;
+    Array.prototype.forEach.call(document.querySelectorAll('.tab'), function (tab) {
+      tab.className = (tab.getAttribute('data-tab') === name) ? 'tab on' : 'tab';
+    });
+    $('pane-shop').className = (name === 'shop') ? 'pane on' : 'pane';
+    $('pane-auction').className = (name === 'auction') ? 'pane on' : 'pane';
+    hideNotice();
+    if (name === 'shop' && !S.shop.loaded) { loadShop(); }
+    if (name === 'auction' && !S.auction.loaded) { loadAuction(); loadCollection(0); }
+  }
+
+  // -------------------------------------------------------------------------
+  // 卡包商店
+  // -------------------------------------------------------------------------
+  function loadShop() {
+    $('shopList').innerHTML = '<div class="empty">加载卡包清单…</div>';
+    apiGet('/shop').then(function (res) {
+      if (res.status === 401) { showGate(); return; }
+      if (!res.data || !res.data.items) {
+        if (res.status === 401) { showGate(); return; }
+        $('shopList').innerHTML = '<div class="empty">' + esc(reasonOf(res)) + '</div>';
+        $('shopHint').textContent = '读取失败';
+        showNotice(reasonOf(res));
+        return;
+      }
+      var data = res.data;
+      S.shop.loaded = true;
+      S.shop.available = data.available !== false;
+      S.shop.items = data.items || [];
+      if (typeof data.balance === 'number') { S.balance = data.balance; }
+      renderWallet();
+      renderShop();
+      if (data.reason === 'no_economy' || !S.shop.available) {
+        $('shopBanner').innerHTML = economyBanner();
+      } else {
+        $('shopBanner').innerHTML = '';
+      }
+      if (data.error) { showNotice(String(data.error)); }
+    });
+  }
+
+  function renderShop() {
+    var list = $('shopList');
+    var items = S.shop.items || [];
+    $('shopHint').textContent = items.length ? ('共 ' + items.length + ' 种卡包') : '商店暂时没有卡包';
+    if (!items.length) {
+      list.innerHTML = '<div class="empty">😴 商店暂时没有上架的卡包，等维护好再来看看。</div>';
+      return;
+    }
+    var canCheck = typeof S.balance === 'number';
+    var html = items.map(function (item) {
+      var price = Number(item.price) || 0;
+      var owned = Number(item.owned) || 0;
+      var cards = Number(item.cards) || 1;
+      var poor = canCheck && S.balance < price;
+      var disabled = poor || !S.shop.available;
+      var label = !S.shop.available ? '经济模块未加载' : (poor ? '金币不够' : '购买');
+      var hint = '';
+      if (poor) {
+        hint = '<div class="meta" style="color:#ff9db3">金币不够：需要 ' + fmt(price)
+          + '，你有 ' + fmt(S.balance) + '</div>';
+      } else if (!S.shop.available) {
+        hint = '<div class="meta" style="color:#ff9db3">经济模块未加载，暂时买不了</div>';
+      }
+      var sheet = SHELF_LABEL[item.shelf] || item.shelf || '普通';
+      var cls = 'sheet' + (item.shelf && item.shelf !== 'normal' ? ' ' + esc(item.shelf) : '');
+      return '<div class="card">'
+        + '<div class="row">'
+        + '<div class="grow">'
+        + '<div class="name ellipsis">' + esc(item.name || item.key)
+        + '<span class="' + cls + '">' + esc(sheet) + '</span>'
+        + '</div>'
+        + '<div class="meta">一包 ' + fmt(cards) + ' 张 · 已有 ' + fmt(owned) + ' 包</div>'
+        + '</div>'
+        + '<div class="price">' + fmt(price) + ' 金币</div>'
+        + '</div>'
+        + hint
+        + '<button class="btn wide" type="button" style="margin-top:10px"'
+        + ' data-buy="' + esc(item.key) + '"' + (disabled ? ' disabled' : '') + '>'
+        + esc(label) + '</button>'
+        + '</div>';
+    }).join('');
+    list.innerHTML = html;
+  }
+
+  function buyPack(key, button) {
+    if (!key) { return; }
+    button.disabled = true;
+    var oldText = button.textContent;
+    button.textContent = '购买中…';
+    apiPost('/shop/buy', { pack: key, count: 1 }).then(function (res) {
+      var data = res.data || {};
+      button.disabled = false;
+      button.textContent = oldText;
+      if (data.ok === true) {
+        if (typeof data.balance === 'number') { S.balance = data.balance; renderWallet(); }
+        showModal('购买成功', data.message
+          || ('买了 ' + (data.name || key) + ' ×' + fmt(data.count) + '，花了 '
+              + fmt(data.cost) + ' 金币，余额 ' + fmt(data.balance) + '。'));
+        hideNotice();
+        loadShop();       // 重新拉清单（"已有 N 包"、余额、按钮状态都刷新）
+        return;
+      }
+      if (res.status === 401) { showGate(); return; }
+      var text = reasonOf(res);
+      showNotice(text);
+      toast('没买成：' + text);
+      // 余额不够时顺手刷新一下清单，让按钮状态跟上真实余额
+      if (data.reason === 'insufficient' && typeof data.balance === 'number') {
+        S.balance = data.balance; renderWallet(); renderShop();
+      }
+    });
+  }
+
+  // -------------------------------------------------------------------------
+  // 拍卖行：列表 + 我的拍卖
+  // -------------------------------------------------------------------------
+  function loadAuction() {
+    $('openList').innerHTML = '<div class="empty">加载拍卖行…</div>';
+    $('mineList').innerHTML = '';
+    apiGet('/auction').then(function (res) {
+      if (res.status === 401) { showGate(); return; }
+      if (!res.data || (!res.data.open && !res.data.mine)) {
+        $('openList').innerHTML = '<div class="empty">' + esc(reasonOf(res)) + '</div>';
+        showNotice(reasonOf(res));
+        return;
+      }
+      var data = res.data;
+      S.auction.loaded = true;
+      S.auction.available = data.available !== false;
+      S.auction.open = data.open || [];
+      S.auction.mine = data.mine || [];
+      S.auction.minStep = Number(data.min_step) || 1;
+      if (typeof data.balance === 'number') { S.balance = data.balance; }
+      renderWallet();
+      $('auctionBanner').innerHTML =
+        (data.reason === 'no_economy' || !S.auction.available) ? economyBanner() : '';
+      renderOpenList();
+      renderMineList();
+      startClock();
+      if (data.error) { showNotice(String(data.error)); }
+    });
+  }
+
+  function remainText(seconds) {
+    var total = Math.max(0, Math.round(Number(seconds) || 0));
+    if (!total) { return '已结束'; }
+    var day = Math.floor(total / 86400);
+    var hour = Math.floor((total % 86400) / 3600);
+    var minute = Math.floor((total % 3600) / 60);
+    var second = total % 60;
+    if (day > 0) { return day + ' 天 ' + hour + ' 小时'; }
+    if (hour > 0) { return hour + ' 小时 ' + minute + ' 分'; }
+    if (minute > 0) { return minute + ' 分 ' + second + ' 秒'; }
+    return second + ' 秒';
+  }
+
+  function remainingOf(item) {
+    var ends = Number(item.ends_at) || 0;
+    if (!ends) { return Number(item.remaining) || 0; }
+    return Math.max(0, ends - Math.floor(Date.now() / 1000));
+  }
+
+  function renderOpenList() {
+    var list = $('openList');
+    var items = S.auction.open || [];
+    $('openHint').textContent = items.length ? (items.length + ' 场竞价中') : '暂时没人挂拍卖';
+    if (!items.length) {
+      list.innerHTML = '<div class="empty">🍃 拍卖行现在空空的，第一个上架的说不定能卖出好价。</div>';
+      return;
+    }
+    list.innerHTML = items.map(function (item) {
+      var mine = !!item.mine;
+      var top = Number(item.top_bid) || 0;
+      var next = Number(item.next_bid) || (Number(item.start_price) || 0);
+      var priceLine = top > 0
+        ? ('当前最高 <b>' + fmt(top) + '</b> 金币')
+        : ('还没人出价 · 起拍 <b>' + fmt(item.start_price) + '</b> 金币');
+      var bidderLine = item.bids > 0
+        ? ('出价 ' + fmt(item.bids) + ' 次 · 最高出价者 ' + (esc(item.top_bidder) || '（匿名）'))
+        : '出价 0 次';
+      if (mine) {
+        return '<div class="card">'
+          + '<div class="row"><div class="grow">'
+          + '<div class="name ellipsis">' + esc(item.name) + '<span class="tag">我上架的</span></div>'
+          + '<div class="meta">' + esc(item.serial) + ' · ' + esc(item.tier_label || '')
+          + ' · #' + fmt(item.id) + '</div>'
+          + '</div><div class="price">' + fmt(top || item.start_price) + '</div></div>'
+          + '<div class="kv" style="margin-top:8px"><span>' + priceLine + '</span></div>'
+          + '<div class="meta">' + bidderLine + ' · 剩余 <span data-remain="'
+          + fmt(item.id) + '">' + remainText(remainingOf(item)) + '</span></div>'
+          + '<div class="meta" style="color:#ff9db3">这是你上架的，不能对自己的拍卖出价</div>'
+          + '</div>';
+      }
+      var disabled = !S.auction.available;
+      var editable = disabled ? ' disabled' : '';
+      return '<div class="card">'
+        + '<div class="row"><div class="grow">'
+        + '<div class="name ellipsis">' + esc(item.name) + '</div>'
+        + '<div class="meta">' + esc(item.serial) + ' · ' + esc(item.tier_label || '')
+        + ' · #' + fmt(item.id) + '</div>'
+        + '</div><div class="price">' + fmt(top || item.start_price) + '</div></div>'
+        + '<div class="kv" style="margin-top:8px"><span>' + priceLine + '</span></div>'
+        + '<div class="meta">' + bidderLine + ' · 剩余 <span data-remain="'
+        + fmt(item.id) + '">' + remainText(remainingOf(item)) + '</span></div>'
+        + '<div class="bid-row">'
+        + '<input class="input" type="number" inputmode="numeric" min="' + fmt(next)
+        + '" step="1" value="' + fmt(next) + '" data-bid-input="' + fmt(item.id) + '"'
+        + editable + ' aria-label="出价金额">'
+        + '<button class="btn" type="button" data-bid="' + fmt(item.id) + '"'
+        + (disabled ? ' disabled' : '') + '>'
+        + (disabled ? '经济模块未加载' : '出价') + '</button>'
+        + '</div>'
+        + '<div class="meta">下一口至少 ' + fmt(next) + ' 金币（加价幅度 '
+        + fmt(S.auction.minStep) + '）</div>'
+        + '</div>';
+    }).join('');
+  }
+
+  function renderMineList() {
+    var list = $('mineList');
+    var items = S.auction.mine || [];
+    $('mineHint').textContent = items.length ? (items.length + ' 场') : '';
+    if (!items.length) {
+      list.innerHTML = '<div class="empty">📭 你还没挂过拍卖：在上面选一张卡就能上架。</div>';
+      return;
+    }
+    list.innerHTML = items.map(function (item) {
+      var status = String(item.status || '');
+      var cls = 'tag' + (status === 'sold' ? ' ok' : (status === 'unsold' || status === 'error' ? ' bad' : ''));
+      var result;
+      if (status === 'sold') {
+        result = '成交价 ' + fmt(item.top_bid) + ' 金币 · 买家 ' + (esc(item.top_bidder) || '（匿名）');
+      } else if (status === 'unsold') {
+        result = '没人出价，卡已经退回你的收藏';
+      } else if (status === 'error') {
+        result = '结算异常，管理员会手工处理';
+      } else {
+        result = '剩余 <span data-remain="' + fmt(item.id) + '">'
+          + remainText(remainingOf(item)) + '</span>'
+          + (Number(item.top_bid) > 0 ? ' · 当前最高 ' + fmt(item.top_bid) : ' · 还没人出价');
+      }
+      return '<div class="card">'
+        + '<div class="row"><div class="grow">'
+        + '<div class="name ellipsis">' + esc(item.name) + '<span class="' + cls + '">'
+        + esc(item.status_text || '未知') + '</span></div>'
+        + '<div class="meta">' + esc(item.serial) + ' · #' + fmt(item.id)
+        + ' · 起拍 ' + fmt(item.start_price) + '</div>'
+        + '</div></div>'
+        + '<div class="meta">' + result + '</div>'
+        + '</div>';
+    }).join('');
+  }
+
+  /** 每秒刷新"剩余时间"（只改文字，不重排列表）。 */
+  function startClock() {
+    if (S.clock) { return; }
+    S.clock = setInterval(function () {
+      var nodes = document.querySelectorAll('[data-remain]');
+      if (!nodes.length) { return; }
+      var byId = {};
+      (S.auction.open || []).forEach(function (item) { byId[String(item.id)] = item; });
+      (S.auction.mine || []).forEach(function (item) { byId[String(item.id)] = item; });
+      Array.prototype.forEach.call(nodes, function (node) {
+        var item = byId[node.getAttribute('data-remain')];
+        if (!item) { return; }
+        var text = remainText(remainingOf(item));
+        if (node.textContent !== text) { node.textContent = text; }
+      });
+    }, 1000);
+  }
+
+  function bid(auctionId) {
+    var input = document.querySelector('[data-bid-input="' + auctionId + '"]');
+    var amount = input ? parseInt(input.value, 10) : NaN;
+    if (!isFinite(amount) || amount <= 0) {
+      showNotice('出价要填一个 ≥1 的整数金币。');
+      return;
+    }
+    var button = document.querySelector('[data-bid="' + auctionId + '"]');
+    if (button) { button.disabled = true; button.textContent = '出价中…'; }
+    apiPost('/auction/bid', { id: Number(auctionId), amount: amount }).then(function (res) {
+      var data = res.data || {};
+      if (button) { button.disabled = false; button.textContent = '出价'; }
+      if (data.ok === true) {
+        if (typeof data.balance === 'number') { S.balance = data.balance; renderWallet(); }
+        showModal('出价成功', data.message
+          || ('你出价 ' + fmt(data.amount) + ' 金币，余额 ' + fmt(data.balance) + '。'));
+        hideNotice();
+        loadAuction();
+        return;
+      }
+      if (res.status === 401) { showGate(); return; }
+      var text = reasonOf(res);
+      showNotice(text);
+      toast('出价失败：' + text);
+      if (data.min_bid) {          // 出价太低：把输入框改成最低可出价，省得玩家自己算
+        if (input) { input.value = fmt(data.min_bid); }
+      }
+    });
+  }
+
+  // -------------------------------------------------------------------------
+  // 拍卖行：上架（我的收藏 → 搜索 + 翻页 → 单选一张卡）
+  // -------------------------------------------------------------------------
+  // 注意：这一整页只读 localStorage 里的 token，**从不写游戏存档**
+  // （human-archive-pixel-2 归游戏页 bridge.js 管），所以买包/出价不会和下一次
+  // 存档同步打架 —— 这里买完只刷新自己的列表与余额。
+  var COLL_PAGE_SIZE = 20;
+
+  function loadCollection(page) {
+    var target = Math.max(0, Number(page) || 0);
+    var q = $('collQ').value.trim();
+    $('collHint').textContent = '加载收藏…';
+    $('collList').innerHTML = '<div class="empty">加载收藏…</div>';
+    var params = 'page=' + target + '&size=' + COLL_PAGE_SIZE;
+    if (q) { params += '&q=' + encodeURIComponent(q); }
+    apiGet('/collection', params).then(function (res) {
+      if (res.status === 401) { showGate(); return; }
+      if (!res.data || !res.data.items) {
+        $('collHint').textContent = '收藏读取失败';
+        $('collList').innerHTML = '<div class="empty">' + esc(reasonOf(res)) + '</div>';
+        showNotice(reasonOf(res));
+        return;
+      }
+      var data = res.data;
+      S.collection.items = data.items || [];
+      S.collection.page = Number(data.page) || 0;
+      S.collection.pages = Number(data.pages) || 1;
+      S.collection.total = Number(data.total) || 0;
+      S.collection.q = q;
+      S.collection.loaded = true;
+      renderCollection();
+    });
+  }
+
+  function renderCollection() {
+    var list = $('collList');
+    var items = S.collection.items || [];
+    var picked = S.collection.picked;
+    $('collHint').textContent = S.collection.total
+      ? ('收藏 ' + S.collection.total + ' 张' + (S.collection.q ? '（搜索：' + S.collection.q + '）' : ''))
+      : (S.collection.q ? '没搜到这张卡' : '你的收藏是空的，先去抽卡吧');
+    $('collPage').textContent = '第 ' + (S.collection.page + 1) + ' / ' + S.collection.pages
+      + ' 页 · 共 ' + S.collection.total + ' 张';
+    $('collPrev').disabled = S.collection.page <= 0;
+    $('collNext').disabled = S.collection.page + 1 >= S.collection.pages;
+    if (!items.length) {
+      list.innerHTML = '<div class="empty">'
+        + (S.collection.q ? '没搜到：换个名字或编号试试' : '还没有可上架的卡，先去抽卡吧')
+        + '</div>';
+      renderPicked();
+      return;
+    }
+    list.innerHTML = items.map(function (item) {
+      var on = picked && picked.uid === item.uid;
+      var tier = item.tier_label || TIER_LABEL[item.tier] || 'N';
+      return '<label class="pick' + (on ? ' on' : '') + '">'
+        + '<input type="radio" name="collPick" value="' + esc(item.uid) + '"'
+        + (on ? ' checked' : '') + (item.locked ? ' disabled' : '') + '>'
+        + '<span class="info">'
+        + '<span class="nm">' + esc(item.name) + '</span>'
+        + '<span class="sub">' + esc(tier) + ' · ' + esc(item.serial)
+        + (item.index ? ' · 收藏 #' + fmt(item.index) : '')
+        + (item.locked ? ' · 拍卖中' : '') + '</span>'
+        + '</span>'
+        + '<span class="sc">' + fmt(item.score) + ' 分</span>'
+        + '</label>';
+    }).join('');
+    renderPicked();
+  }
+
+  function renderPicked() {
+    var picked = S.collection.picked;
+    var node = $('collPicked');
+    if (!picked) {
+      node.innerHTML = '还没选卡：在上面点一张要卖的卡';
+      return;
+    }
+    node.innerHTML = '已选：<b>' + esc(picked.name) + '</b>　'
+      + esc(picked.tier_label || TIER_LABEL[picked.tier] || 'N')
+      + ' · ' + fmt(picked.score) + ' 分 · ' + esc(picked.serial || picked.uid);
+  }
+
+  function pickCard(uid) {
+    var items = S.collection.items || [];
+    for (var index = 0; index < items.length; index += 1) {
+      if (items[index].uid === uid && !items[index].locked) {
+        S.collection.picked = items[index];
+        break;
+      }
+    }
+    Array.prototype.forEach.call(document.querySelectorAll('.pick'), function (row) {
+      var input = row.querySelector('input[type="radio"]');
+      var on = !!(input && input.checked);
+      row.className = on ? 'pick on' : 'pick';
+    });
+    renderPicked();
+  }
+
+  function createAuction() {
+    var picked = S.collection.picked;
+    if (!picked || !picked.uid) {
+      showNotice('先选一张要上架的卡：在上面点一张卡（可以用搜索框找）。');
+      return;
+    }
+    var card = picked.uid;
+    var price = parseInt($('startPrice').value, 10);
+    if (!isFinite(price) || price < 1) {
+      showNotice('起拍价要填一个 ≥1 的整数金币。');
+      return;
+    }
+    var hours = parseInt($('hours').value, 10) || 24;
+    var button = $('createBtn');
+    button.disabled = true;
+    button.textContent = '上架中…';
+    apiPost('/auction/create', { uid: card, start_price: price, hours: hours }).then(function (res) {
+      var data = res.data || {};
+      button.disabled = false;
+      button.textContent = '上架';
+      if (data.ok === true) {
+        showModal('已上架', data.message
+          || ('#' + fmt(data.id) + ' 已上架，起拍 ' + fmt(data.start_price) + ' 金币，'
+              + fmt(data.hours) + ' 小时后结束。\n这张卡已经从收藏里锁进拍卖行。'));
+        hideNotice();
+        S.collection.picked = null;      // 这张卡已经离开收藏，选卡状态清掉
+        loadAuction();
+        loadCollection(S.collection.page);   // 停在当前页，刷新收藏
+        return;
+      }
+      if (res.status === 401) { showGate(); return; }
+      var text = reasonOf(res);
+      showNotice(text);
+      toast('上架失败：' + text);
+      if (data.reason === 'locked' || data.reason === 'not-owned') {
+        S.collection.picked = null;
+        loadCollection(S.collection.page);
+      }
+    });
+  }
+
+  // -------------------------------------------------------------------------
+  // 启动
+  // -------------------------------------------------------------------------
+  function showGate() {
+    $('gate').className = 'gate on';
+    $('notice').className = 'notice';
+  }
+
+  function bindEvents() {
+    Array.prototype.forEach.call(document.querySelectorAll('.tab'), function (tab) {
+      tab.addEventListener('click', function () {
+        switchTab(tab.getAttribute('data-tab'));
+      });
+    });
+    $('noticeClose').addEventListener('click', hideNotice);
+    $('modalClose').addEventListener('click', hideModal);
+    $('gateBack').addEventListener('click', goBack);
+
+    $('shopList').addEventListener('click', function (event) {
+      var button = event.target.closest ? event.target.closest('[data-buy]') : null;
+      if (!button || button.disabled) { return; }
+      buyPack(button.getAttribute('data-buy'), button);
+    });
+
+    $('openList').addEventListener('click', function (event) {
+      var button = event.target.closest ? event.target.closest('[data-bid]') : null;
+      if (!button || button.disabled) { return; }
+      bid(button.getAttribute('data-bid'));
+    });
+
+    // 收藏：搜索 / 翻页 / 单选
+    $('collSearch').addEventListener('click', function () { loadCollection(0); });
+    $('collQ').addEventListener('keydown', function (event) {
+      if (event.key === 'Enter') { event.preventDefault(); loadCollection(0); }
+    });
+    $('collPrev').addEventListener('click', function () {
+      loadCollection(Math.max(0, S.collection.page - 1));
+    });
+    $('collNext').addEventListener('click', function () {
+      loadCollection(Math.min(S.collection.pages - 1, S.collection.page + 1));
+    });
+    $('collList').addEventListener('change', function (event) {
+      var input = event.target;
+      if (!input || input.type !== 'radio') { return; }
+      pickCard(input.value);
+    });
+    $('collList').addEventListener('click', function (event) {   // 点整行也能选
+      var row = event.target.closest ? event.target.closest('.pick') : null;
+      if (!row || !row.querySelector) { return; }
+      var input = row.querySelector('input[type="radio"]');
+      if (input && !input.disabled && !input.checked) {
+        input.checked = true;
+        pickCard(input.value);
+      }
+    });
+    $('createBtn').addEventListener('click', createAuction);
+  }
+
+  function goBack() {
+    try { window.location.href = './'; } catch (e) { /* 忽略 */ }
+  }
+
+  function boot() {
+    $('backLink').setAttribute('href', './');
+    bindEvents();
+    renderWallet();
+    $('shopList').innerHTML = '<div class="empty">加载中…</div>';
+    S.token = readToken();
+    if (!S.token) {
+      // 没有 token：整页挡住，只告诉玩家去哪拿链接（绝不发请求）
+      showGate();
+      $('shopHint').textContent = EMPTY_HINT;
+      return;
+    }
+    loadShop();
+    // 拍卖行等切到那个 Tab 再拉（首屏少两个请求）
+  }
+
+  try { boot(); } catch (error) {
+    showNotice('页面脚本出错：' + (error && error.message ? error.message : error));
+    try { if (window.console) { window.console.error('[bcards-shop] 启动失败', error); } }
+    catch (e) { /* 忽略 */ }
+  }
+
+  // 诊断用（不含 token）
+  window.__bcardsShop = {
+    version: '1.0.0',
+    api: API,
+    state: function () {
+      return { hasToken: !!S.token, balance: S.balance, tab: S.tab,
+               shop: S.shop.items.length, open: S.auction.open.length,
+               mine: S.auction.mine.length };
+    },
+    reload: function () { loadShop(); loadAuction(); loadCollection(S.collection.page); }
+  };
+})();
+</script>
+</body>
+</html>

@@ -147,17 +147,56 @@ class FakeEvent:
 # ---------------------------------------------------------------------------
 
 
-def _collect_handlers():
-    """从框架的待注册表里取出本插件注册的处理器。"""
+def _live_entries():
+    """注册表里「函数对象仍是其模块属性」的条目（= 当前真正在用的那一批）。"""
     from core.plugin import decorators
 
-    entries = list(decorators._pending_handlers)
-    picked = []
-    for entry in entries:
+    live: dict[str, dict] = {}
+    for entry in list(decorators._pending_handlers):
         func = entry['func']
-        module = getattr(func, '__module__', '')
-        if 'bcards100' in module:
-            picked.append(entry)
+        module_name = getattr(func, '__module__', '')
+        if 'bcards100' not in module_name:
+            continue
+        module = sys.modules.get(module_name)
+        if module is None or getattr(module, getattr(func, '__name__', ''), None) is not func:
+            continue          # 旧模块实例留下的条目：跳过
+        live[getattr(func, '__qualname__', '') or entry.get('name', '')] = entry
+    return list(live.values())
+
+
+def _revive_handler_modules() -> None:
+    """重新导入 handler 模块，让 ``@handler`` 装饰器按当前模块对象重新注册一遍。
+
+    ``main.py``（以及测试夹具）清掉子模块缓存后，注册表里只剩指向旧模块的条目，
+    而旧模块用的是上一轮的 ``store`` / ``runtime``（旧数据目录）—— 派发过去就会
+    "抽了卡但存档里没有卡"。这里按条目上的模块名重新导入，只重建 handler 那一批，
+    **跳过** ``handlers.web``（它会注册路由/页面，重复导入没有好处）。
+    """
+    import importlib
+
+    from core.plugin import decorators
+
+    names = set()
+    for entry in list(decorators._pending_handlers):
+        module_name = str(getattr(entry['func'], '__module__', ''))
+        if not module_name.startswith('plugins.bcards100.handlers'):
+            continue
+        if module_name.endswith('handlers.web'):
+            continue
+        names.add(module_name)
+    for module_name in sorted(names):
+        try:
+            importlib.import_module(module_name)
+        except Exception as error:      # 重建失败也不该让工具崩
+            print(f'[warn] 重新导入 {module_name} 失败：{error}')
+
+
+def _collect_handlers():
+    """从框架的待注册表里取出本插件注册的处理器（永远取当前活着的那一批）。"""
+    picked = _live_entries()
+    if not picked:
+        _revive_handler_modules()
+        picked = _live_entries()
     return picked
 
 

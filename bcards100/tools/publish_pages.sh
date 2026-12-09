@@ -18,7 +18,9 @@ fi
 
 cd "$TMP"
 git init -q -b gh-pages
-cp "$PLUGIN_DIR/assets/web/index.html" "$PLUGIN_DIR/assets/web/bridge.js" .
+# 原版页面（含内联 bridge）+ 桥接脚本 + 金币商店/拍卖行独立页（相对引用同目录的 config.js）
+cp "$PLUGIN_DIR/assets/web/index.html" "$PLUGIN_DIR/assets/web/bridge.js" \
+   "$PLUGIN_DIR/assets/web/shop.html" .
 cat > config.js <<JS
 /** 插件接口地址（HTTPS，不带结尾斜杠）。同源部署时留空字符串。 */
 window.BCARDS_API_BASE = '${API_BASE}';
@@ -32,5 +34,6 @@ git remote add origin "$REPO_URL"
 git push -f origin gh-pages
 echo "已发布到 gh-pages（接口地址：${API_BASE}）"
 echo "网页地址：${SITE_URL}"
+echo "金币商店 / 拍卖行：${SITE_URL}shop.html（游戏页底部导航第 5 个「商店」直达）"
 echo "登录方式：QQ 私聊机器人发 /登录，点它回复的带 token 链接（一次一条，30 天有效）。"
 rm -rf "$TMP"

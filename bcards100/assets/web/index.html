@@ -1239,7 +1239,7 @@ html.tab-layout #frame>main>section:not(#homeView){flex-shrink:0;padding-top:12p
 <!-- bcards:inline-bridge -->
 <script>
 /*!
- * 1000亿分之一 · 网页桥接脚本（bridge.js v2：链接带 token，无登录浮层，目标 iOS Safari 14+）
+ * 1000亿分之一 · 网页桥接脚本（bridge.js v3：链接带 token，无登录浮层，目标 iOS Safari 14+）
  *
  * 服务端把它注入到原版 index.html 的 </head> 之前——原版脚本在 body 里、解析即启动，所以
  * 只能在这里**同步**把存档读回来：① 读 hash 里的 `#token=` → 存 localStorage → replaceState
@@ -1285,8 +1285,9 @@ html.tab-layout #frame>main>section:not(#homeView){flex-shrink:0;padding-top:12p
   var DETAIL_CSS = 'margin-top:10px;color:#a9a7bd;font-size:14px;word-break:break-word;', FOOT_CSS = 'margin-top:14px;color:#6f6d85;font-size:12px;word-break:break-all;';
   // 左上角头像（32×32 圆形 + 一行 11px「已登录」）：fixed + pointer-events:none，
   // 绝不挡原版按钮；z-index 卡在静态提示层（2147483000）之下，提示层一出就被它盖住。
+  // 注：iOS 14.0 的 flex 不认 gap，所以间距用 img 的 margin-right 兜底（gap 只当新浏览器的锦上添花）
   var AVATAR_WRAP_CSS = 'position:fixed;left:10px;top:10px;z-index:2147482400;display:flex;align-items:center;gap:6px;pointer-events:none;visibility:visible;';
-  var AVATAR_IMG_CSS = 'width:32px;height:32px;border-radius:50%;display:block;background:#12121c;border:1px solid #2b2b40;visibility:visible;';
+  var AVATAR_IMG_CSS = 'width:32px;height:32px;border-radius:50%;display:block;margin-right:6px;background:#12121c;border:1px solid #2b2b40;visibility:visible;';
   var AVATAR_TEXT_CSS = 'font:11px/1.2 ' + FONT + ';color:#a9a7bd;white-space:nowrap;visibility:visible;';
   // 提示层必须"强制可见"：原版启动期会给祖先加 opacity:0 / filter / transform，子元素救不回来
   var HINT_FORCED = HINT_CSS + 'visibility:visible !important;opacity:1 !important;filter:none !important;display:flex !important;';
@@ -1419,13 +1420,17 @@ html.tab-layout #frame>main>section:not(#homeView){flex-shrink:0;padding-top:12p
 
   // ---- 手机端自绘底部导航（不再和原版布局较劲）-----------------------
   // 原版 .home-entries 在窄屏会被裁掉第 4 个（市场）。这里在 <=560px 时
-  // 隐藏原版导航条，用我们自己的 4 个小按钮代替，点击时转发 .click() 给原版按钮，
-  // 行为完全一致（切页面、播放动画都由原版处理）。
+  // 隐藏原版导航条，用我们自己的 5 个小按钮代替：前 4 个点击时转发 .click() 给原版
+  // 按钮，行为完全一致（切页面、播放动画都由原版处理）；第 5 个「商店」跳到
+  // 独立页 shop.html（金币商店 / 拍卖行，见 assets/web/shop.html）。
+  //: 商店页地址：与游戏页同目录（GitHub Pages 与 /bcards/ 同源部署都适用）
+  var SHOP_PAGE = './shop.html';
   var DOCK_ITEMS = [
     ['homeButton', '主页', '🏠'],
     ['binderButton', '图鉴', '📖'],
     ['trophyButton', '奖杯', '🏆'],
-    ['marketButton', '市场', '🏪']
+    ['marketButton', '市场', '🏪'],
+    ['@page', '商店', '🛒']    // '@' 前缀 = 跳转独立页面，不是点原版按钮
   ];
   function injectMobileDock() {
     if (document.getElementById('bcards-dock-style')) return;
@@ -1458,6 +1463,10 @@ html.tab-layout #frame>main>section:not(#homeView){flex-shrink:0;padding-top:12p
         b.innerHTML = '<i>' + item[2] + '</i><span>' + item[1] + '</span>';
         if (index === 0) b.className = 'on';
         b.addEventListener('click', function () {
+          if (item[0].charAt(0) === '@') {   // 商店：独立页面，直接跳转（不会点错原版按钮）
+            try { window.location.href = SHOP_PAGE; } catch (e) { /* 忽略 */ }
+            return;
+          }
           var target = document.getElementById(item[0]);
           if (target && typeof target.click === 'function') target.click();
           Array.prototype.forEach.call(bar.children, function (c) { c.className = ''; });

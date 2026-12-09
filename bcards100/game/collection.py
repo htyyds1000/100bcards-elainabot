@@ -1,7 +1,8 @@
 """图鉴与收藏统计（原版「收藏 + 图鉴」的移植，供 api/handlers 调用）。
 
 存档契约来自原版 `save`：
-    keys        : ["id:age", ...]  按首次收录顺序追加，**只增不减**
+    keys        : ["id:age", ...]  按首次收录顺序追加（**唯一会变少的场景是分享/送出**，
+                  见 :func:`remove_card`：原版分享只是复制一张，本插件分享 = 把卡送出去）
     cardWishes  : {"id:age": wishId}
     nameOverrides: {"id:age": "名字"}
     favorites   : ["id:age", ...]
@@ -381,6 +382,106 @@ def newest_key(save: dict) -> str | None:
     """最近收录的一张卡的卡键（原版 `save.keys` 末尾，也就是最后一次抽到/领到的卡）。"""
     keys = save_keys(save)
     return keys[-1] if keys else None
+
+
+# ---------------------------------------------------------------------------
+# 分享 = 送出（原版 `giftSeal` 只"复制一张"，本插件改成"转移"）
+#
+# 分享成功后这张卡就**离开分享者的图鉴**了，所以除了 `save['keys']`，挂在同一个
+# 卡键上的附属记录也必须一起摘掉（愿望 / 改名 / 收藏夹 / 前世）——否则以后重新
+# 抽到同一张卡时，会莫名带上"上一个主人"留下的标签。
+#
+# `save['gifted']`（收到过几张礼物卡，奖杯口径）**不动**：那是历史计数，不是这张
+# 卡的附属数据。
+# ---------------------------------------------------------------------------
+
+#: `remove_card()` 撤销凭据里"这一项本来没有"的哨兵（区别于"值是 None"）
+_MISSING = object()
+
+#: 挂在卡键上的附属表（卡键 → 值）
+_KEYED_TABLES = ('cardWishes', 'nameOverrides', 'pastLives')
+
+
+def remove_card(save: dict, key: str) -> dict | None:
+    """把一张卡从存档里彻底移出，返回可回滚的撤销凭据。
+
+    ``key``（``'id:age'``）不在存档里时返回 ``None``，存档一个字节都不动。
+    撤销凭据交给 :func:`restore_card` 就能原样放回去（分享落库失败时的回滚）。
+
+    清理范围：``keys``（连同重复项）、``cards``（骨架 schema）、``cardWishes``、
+    ``nameOverrides``、``pastLives``、``favorites``。
+    """
+    if not isinstance(save, dict) or not isinstance(key, str) or not key:
+        return None
+    undo = {'key': key, 'index': None, 'dup': 0,
+            'card': _MISSING, 'tables': {}, 'favorite_index': None}
+    found = False
+    keys = save.get('keys')
+    if isinstance(keys, list):
+        kept, removed = [], 0
+        for item in keys:
+            if item == key:
+                if undo['index'] is None:
+                    undo['index'] = len(kept)     # 记下原来的位置，回滚时插回去
+                removed += 1
+                continue
+            kept.append(item)
+        if removed:
+            undo['dup'] = removed - 1             # 原始列表里除第一个之外的重复项
+            save['keys'] = kept
+            found = True
+    cards = save.get('cards')
+    if isinstance(cards, dict) and key in cards:
+        undo['card'] = cards.pop(key)
+        found = True
+    for table in _KEYED_TABLES:
+        bucket = save.get(table)
+        if isinstance(bucket, dict) and key in bucket:
+            undo['tables'][table] = bucket.pop(key)
+            found = True
+    favorites = save.get('favorites')
+    if isinstance(favorites, list) and key in favorites:
+        undo['favorite_index'] = favorites.index(key)
+        save['favorites'] = [item for item in favorites if item != key]
+        found = True
+    return undo if found else None
+
+
+def restore_card(save: dict, undo: dict | None) -> bool:
+    """把 :func:`remove_card` 摘掉的卡放回存档（顺序、附属记录都还原）。"""
+    if not isinstance(save, dict) or not isinstance(undo, dict):
+        return False
+    key = undo.get('key')
+    if not isinstance(key, str) or not key:
+        return False
+    keys = save.get('keys')
+    if isinstance(keys, list):
+        if key not in keys:
+            index = undo.get('index')
+            position = len(keys) if index is None else max(0, min(len(keys), int(index)))
+            keys.insert(position, key)
+        for _ in range(int(undo.get('dup') or 0)):
+            keys.append(key)
+    card = undo.get('card', _MISSING)
+    if card is not _MISSING:
+        cards = save.get('cards')
+        if not isinstance(cards, dict):
+            cards = save['cards'] = {}
+        cards.setdefault(key, card)
+    for table, value in (undo.get('tables') or {}).items():
+        bucket = save.get(table)
+        if not isinstance(bucket, dict):
+            bucket = save[table] = {}
+        bucket.setdefault(key, value)
+    index = undo.get('favorite_index')
+    if index is not None:
+        favorites = save.get('favorites')
+        if not isinstance(favorites, list):
+            favorites = save['favorites'] = []
+        if key not in favorites:
+            position = max(0, min(len(favorites), int(index)))
+            favorites.insert(position, key)
+    return True
 
 
 def decorate(person: dict, save: dict | None) -> dict:

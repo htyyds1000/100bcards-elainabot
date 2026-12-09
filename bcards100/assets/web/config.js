@@ -41,6 +41,14 @@
  *
  * BCARDS_SITE_URL（可选）：网页自己的地址（= 插件配置 web.site_url）。
  * 只在"没登录/链接失效"的静态提示里用来提示"去哪里拿链接"，留空也能正常玩。
+ *
+ * BCARDS_QLOGO_APPID（可选）：网页左上角头像用的 QQ 官号 AppID。头像地址规则是
+ *
+ *     https://q.qlogo.cn/qqapp/<appid>/<openid>/100?time=<毫秒时间戳>
+ *
+ * 留空就用 bridge.js 内置的默认值 102000590（= 本机器人）。同源部署时**不用手改这里**：
+ * 服务端读配置 web.qlogo_appid，并在返回本文件时追加一行覆盖它。
  */
 window.BCARDS_API_BASE = '';
 window.BCARDS_SITE_URL = '';
+window.BCARDS_QLOGO_APPID = '';

@@ -27,7 +27,7 @@ async def cmd_gift(event, match):
 #: 解出码之后同样走上面的 ``act_gift``，保证两条入口只有一套领取逻辑。
 
 
-@handler(r'^/?(?:分享|分享卡|share)(?:\s+(\S+))?$', name='分享', desc='生成分享卡')
+@handler(r'^/?(?:分享|分享卡|share)(?:\s+(\S+))?$', name='分享', desc='把一张卡送出去（生成礼物码，你会失去它）')
 @_cmd().guard
 async def cmd_share(event, match):
     await _cmd().act_share(event, match.group(1) if match else None)

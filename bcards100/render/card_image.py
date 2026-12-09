@@ -583,10 +583,10 @@ def _paint_tags(img, rows, size, cqi):
 def card_serial(person: dict) -> str:
     """卡牌编号：`人物编号-月龄码`，例如 0017252811549-0329。
 
-    前 11 位沿用原版 `serial()` 的人物编号（与官方卡面一致），后 4 位是月龄，
-    因此「同一个人不同年龄」的两张卡编号不同 —— 与存档键 `id:age` 一一对应。
+    前 13 位是人物编号（左补 0 到 13 位；图鉴 / 后台 / 消息 / 卡面共用同一份格式），
+    后 4 位是月龄，因此「同一个人不同年龄」的两张卡编号不同 —— 与存档键 `id:age` 一一对应。
     """
-    return f"{int(person['id']):011d}-{int(person['age']):04d}"
+    return f"{int(person['id']):013d}-{int(person['age']):04d}"
 
 
 def card_rank_label(person: dict) -> str:

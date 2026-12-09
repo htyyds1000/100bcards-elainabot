@@ -190,6 +190,7 @@ MY_TITLE = '🙋 我的收藏'
 MY_LINES_EMPTY = SAVE_EMPTY
 
 # ---- 礼物 / 分享 / 导入导出 ----
+#: 「分享 = 送出」：分享成功后这张卡会从分享者图鉴里移出（game.api.share_card）
 GIFT_TITLE = '🎁 领取礼物'
 GIFT_OK = '✅ 收到 {name}！这张卡已经放进你的收藏。'
 GIFT_QUOTA = '今日已领 {used}/{limit} 份'
@@ -198,11 +199,24 @@ GIFT_OWNED = '🤝 这张卡你已经有了。'
 GIFT_INVALID = '❓ 这个礼物码认不出来，检查一下有没有粘全？'
 GIFT_PENDING = PENDING
 GIFT_USAGE = '用法：/礼物 礼物码（25 位，可以带横线）'
-SHARE_TITLE = '💌 分享卡'
+SHARE_TITLE = '💌 分享卡（送出这张卡）'
 SHARE_NO_CARD = '还没有可以分享的卡，先去 /抽卡 吧！'
+SHARE_USAGE = '用法：/分享 <编号或 id:age>（例如 /分享 0017252811549-0329）'
+#: 用法提示里必须带的警告：分享 = 送出，不是复制
+SHARE_WARN = '⚠️ 分享 = 送出：这张卡会离开你的图鉴，对方领到后归他。'
 SHARE_HINT = '把图片发出去，或者把下面的礼物码发给朋友。'
 SHARE_CODE = '礼物码：{code}'
+#: 分享成功后的明确提示（验收要求：必须写清"已从图鉴移出"）
+SHARE_TRANSFERRED = '⚠️ 这张卡已经从你的图鉴移出，把礼物码/图片发给对方后，他将获得这张卡'
+SHARE_REMAIN = '你的图鉴还剩 {total} 张'
 SHARE_NO_CODE = '（礼物码模块还在接入中，暂时无法生成）'
+SHARE_AUCTIONING = '🔨 这张卡正在拍卖，不能分享（等拍卖结束再说吧）。'
+SHARE_NOT_OWNED = '❓ 你的图鉴里没有这张卡，先 /图鉴 看看编号。'
+SHARE_INVALID = '❓ 认不出这个编号，试试 /分享 0017252811549-0329 或 /分享 17252811549:329'
+SHARE_PENDING = PENDING
+#: 落库失败但已回滚（卡还在）
+SHARE_ROLLBACK = '❌ 礼物码没能保存成功，这张卡已经放回你的图鉴了，稍后再试一次吧。'
+SHARE_FAILED = '❌ 分享失败了，这张卡还在你的图鉴里，稍后再试一次吧。'
 EXPORT_TITLE = '💾 存档导出'
 EXPORT_HINT = '把下面这段文本原样保存好，用 /导入 就能恢复。'
 EXPORT_TOO_LONG = '存档比较长，已经作为文件发给你了。'
@@ -234,7 +248,7 @@ HELP_LINES = [
     '/同名 <名字> 同名之缘',
     '/奖杯 /等级 进度',
     '/礼物 <码> 领取别人的卡（发图也行）',
-    '/分享 生成分享卡',
+    '/分享 <编号> 把这张卡送出去（生成礼物码，你会失去它）',
     '/查卡 <编号> 看某一张卡',
     '/我的 我的统计',
     '/导出 /导入 存档互通',
@@ -287,7 +301,7 @@ def serial_of(person: dict) -> str:
     except Exception:
         pass
     try:
-        return f"{int(person['id']):011d}-{int(person['age']):04d}"
+        return f"{int(person['id']):013d}-{int(person['age']):04d}"
     except (KeyError, TypeError, ValueError):
         return ''
 

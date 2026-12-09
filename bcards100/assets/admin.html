@@ -1,0 +1,878 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="robots" content="noindex">
+<meta name="referrer" content="no-referrer">
+<title>1000亿分之一 · 管理</title>
+<!--
+  1000亿分之一 · 管理后台（自包含单页：无第三方库、无外链，手机可用）
+
+  三道闸门（页面侧只做展示，真正的判定在服务端）：
+    1. 面板登录态：本页由面板（/api/web-pages/bcards100-admin）用 iframe 打开，
+       未登录面板根本拿不到这段 HTML；
+    2. 开发者白名单：所有接口都带插件登录 token（Authorization: Bearer），
+       服务端拿它解出 openid，不在 admin.openids 名单里就回 403 forbidden；
+    3. 打开页面先调 GET /admin/whoami：403 就整页显示「无权访问」，不渲染任何数据。
+
+  token 从哪来：地址栏 ?token=xxx（打开一次即存进 localStorage 的 bcards_token，
+  与 /bcards/ 网页共用同一个键），或者手动粘贴。它就是你私聊机器人 /登录 拿到的
+  那条链接里的 token —— 本页**没有**第二套密码。
+-->
+<style>
+  :root {
+    --bg: #07070d; --panel: #12121c; --panel2: #171724; --line: #2a2a3d;
+    --text: #e8e6f0; --dim: #a9a7bd; --faint: #6f6d85;
+    --accent: #7c8bff; --ok: #4bd6a0; --warn: #ffc866; --bad: #ff6b81;
+  }
+  * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
+  html, body { margin: 0; background: var(--bg); color: var(--text); }
+  body {
+    font: 15px/1.6 -apple-system, BlinkMacSystemFont, "PingFang SC", "Microsoft YaHei", sans-serif;
+    padding: 0 0 env(safe-area-inset-bottom);
+    overflow-x: hidden;                    /* 手机上绝不横向溢出 */
+  }
+  a { color: var(--accent); }
+  code, .mono { font-family: ui-monospace, Menlo, Consolas, monospace; }
+
+  /* ---------- 门禁页（加载中 / 未登录 / 无权访问） ---------- */
+  .gate { min-height: 100vh; display: flex; align-items: center; justify-content: center; padding: 24px; }
+  .gate .box {
+    width: 100%; max-width: 420px; text-align: center; background: var(--panel);
+    border: 1px solid var(--line); border-radius: 16px; padding: 28px 22px;
+    box-shadow: 0 20px 60px rgba(0, 0, 0, .55);
+  }
+  .gate .icon { font-size: 34px; line-height: 1; margin-bottom: 14px; }
+  .gate h1 { font-size: 19px; margin: 0 0 10px; }
+  .gate p { margin: 0 0 10px; color: var(--dim); font-size: 14px; word-break: break-word; }
+  .gate .tip { color: var(--faint); font-size: 12.5px; }
+  .gate input {
+    width: 100%; margin: 10px 0; padding: 11px 12px; border-radius: 10px;
+    border: 1px solid var(--line); background: #0d0d16; color: var(--text); font-size: 14px;
+  }
+
+  /* ---------- 顶部 ---------- */
+  header {
+    position: sticky; top: 0; z-index: 10; background: rgba(7, 7, 13, .94);
+    backdrop-filter: blur(8px); border-bottom: 1px solid var(--line);
+    padding: 12px 14px 0;
+  }
+  .title { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+  .title h1 { font-size: 16px; margin: 0; font-weight: 600; }
+  .title .who { color: var(--faint); font-size: 12px; margin-left: auto; }
+  .who b { color: var(--dim); font-weight: 600; }
+  .tabs { display: flex; gap: 6px; margin-top: 10px; overflow-x: auto; }
+  .tabs button {
+    flex: 0 0 auto; padding: 8px 14px; border-radius: 10px 10px 0 0; cursor: pointer;
+    border: 1px solid transparent; border-bottom: none; background: none;
+    color: var(--dim); font-size: 14px; font-family: inherit;
+  }
+  .tabs button.on { background: var(--panel); border-color: var(--line); color: var(--text); }
+
+  main { padding: 12px 14px 40px; max-width: 1100px; margin: 0 auto; }
+
+  /* ---------- 工具条 ---------- */
+  .toolbar { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; margin-bottom: 12px; }
+  .toolbar input[type="search"], .toolbar input[type="text"], .toolbar select {
+    flex: 1 1 160px; min-width: 0; padding: 9px 12px; border-radius: 10px;
+    border: 1px solid var(--line); background: #0d0d16; color: var(--text);
+    font-size: 14px; font-family: inherit;
+  }
+  .btn {
+    padding: 9px 14px; border-radius: 10px; border: 1px solid var(--line);
+    background: var(--panel2); color: var(--text); font-size: 14px; cursor: pointer;
+    font-family: inherit; flex: 0 0 auto;
+  }
+  .btn:active { transform: scale(.98); }
+  .btn.primary { background: #2b2f5c; border-color: #3c4180; }
+  .btn.danger { background: #3a1b22; border-color: #6b2a36; color: #ffb3bf; }
+  .btn.ghost { background: none; }
+  .btn[disabled] { opacity: .45; cursor: not-allowed; }
+
+  /* ---------- 列表（卡片式：手机上不横向溢出） ---------- */
+  .list { display: flex; flex-direction: column; gap: 8px; }
+  .row {
+    background: var(--panel); border: 1px solid var(--line); border-radius: 12px;
+    padding: 11px 12px;
+  }
+  .row.click { cursor: pointer; }
+  .row.click:hover { border-color: #38385a; }
+  .cells { display: grid; gap: 6px 14px; grid-template-columns: repeat(auto-fit, minmax(118px, 1fr)); }
+  .cell { min-width: 0; }
+  .cell .k { display: block; color: var(--faint); font-size: 11.5px; line-height: 1.4; }
+  .cell .v { display: block; font-size: 14px; word-break: break-word; }
+  .cell.wide { grid-column: 1 / -1; }
+  .row-head { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+  .row-head .name { font-weight: 600; font-size: 14.5px; }
+  .row-head .grow { flex: 1 1 auto; min-width: 0; }
+
+  .tag {
+    display: inline-block; padding: 1px 8px; border-radius: 999px; font-size: 11.5px;
+    border: 1px solid var(--line); color: var(--dim); white-space: nowrap;
+  }
+  .tag.ok { color: var(--ok); border-color: #23543f; background: #10241c; }
+  .tag.warn { color: var(--warn); border-color: #5a4520; background: #241d10; }
+  .tag.bad { color: var(--bad); border-color: #5c2530; background: #241216; }
+  .tag.info { color: var(--accent); border-color: #333a72; background: #171a33; }
+
+  /* ---------- 分页 ---------- */
+  .pager { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; margin-top: 12px; }
+  .pager .info { color: var(--dim); font-size: 12.5px; }
+  .pager .spacer { flex: 1 1 auto; }
+
+  /* ---------- 玩家详情（展开） ---------- */
+  .detail { margin-top: 10px; border-top: 1px dashed var(--line); padding-top: 10px; }
+  .detail .toolbar { margin-bottom: 10px; }
+  .empty { color: var(--faint); font-size: 13px; padding: 14px 4px; text-align: center; }
+
+  h2.sec {
+    font-size: 13.5px; color: var(--dim); font-weight: 600; margin: 18px 0 8px;
+    display: flex; align-items: center; gap: 8px;
+  }
+  h2.sec:first-child { margin-top: 0; }
+  h2.sec .count { color: var(--faint); font-weight: 400; }
+
+  /* ---------- 提示条 ---------- */
+  #toast {
+    position: fixed; left: 50%; bottom: 22px; transform: translateX(-50%) translateY(20px);
+    max-width: min(92vw, 560px); padding: 11px 16px; border-radius: 12px; font-size: 13.5px;
+    background: #1d2333; border: 1px solid #33405c; color: var(--text);
+    opacity: 0; pointer-events: none; transition: opacity .18s, transform .18s; z-index: 50;
+    word-break: break-word;
+  }
+  #toast.show { opacity: 1; transform: translateX(-50%) translateY(0); }
+  #toast.ok { background: #10322a; border-color: #1f6b52; }
+  #toast.bad { background: #33141b; border-color: #713040; }
+  .loading { color: var(--faint); font-size: 13px; padding: 10px 4px; }
+</style>
+</head>
+<body>
+
+<!-- ============ 门禁页 ============ -->
+<div id="gate" class="gate">
+  <div class="box">
+    <div class="icon" id="gate-icon">⏳</div>
+    <h1 id="gate-title">正在校验身份…</h1>
+    <p id="gate-text">正在读取面板登录态与开发者白名单。</p>
+    <div id="gate-extra"></div>
+    <p class="tip" id="gate-tip"></p>
+  </div>
+</div>
+
+<!-- ============ 管理后台 ============ -->
+<div id="app" hidden>
+  <header>
+    <div class="title">
+      <h1>1000亿分之一 · 管理</h1>
+      <span class="who">开发者 <b id="who-openid">—</b></span>
+    </div>
+    <nav class="tabs">
+      <button class="on" data-tab="players">玩家</button>
+      <button data-tab="logs">日志</button>
+      <button data-tab="goods">分享 &amp; 拍卖</button>
+    </nav>
+  </header>
+
+  <main>
+    <!-- ========== Tab 1：玩家 ========== -->
+    <section id="tab-players">
+      <div class="toolbar">
+        <input type="search" id="players-q" placeholder="搜索玩家 ID（子串）" autocomplete="off">
+        <button class="btn primary" id="players-search">搜索</button>
+        <button class="btn ghost" id="players-reset">重置</button>
+      </div>
+      <div id="players-list" class="list"></div>
+      <div class="pager" id="players-pager"></div>
+    </section>
+
+    <!-- ========== Tab 2：日志 ========== -->
+    <section id="tab-logs" hidden>
+      <div class="toolbar">
+        <select id="logs-kind"><option value="">全部类型</option></select>
+        <button class="btn primary" id="logs-refresh">刷新</button>
+      </div>
+      <div id="logs-list" class="list"></div>
+      <div class="pager" id="logs-pager"></div>
+    </section>
+
+    <!-- ========== Tab 3：分享 & 拍卖 ========== -->
+    <section id="tab-goods" hidden>
+      <h2 class="sec">分享记录 <span class="count" id="shares-count"></span></h2>
+      <div class="toolbar">
+        <select id="shares-status">
+          <option value="">全部状态</option>
+          <option value="open">待领取</option>
+          <option value="claimed">已领取</option>
+          <option value="revoked">已撤销</option>
+        </select>
+        <button class="btn primary" id="shares-refresh">刷新</button>
+      </div>
+      <div id="shares-list" class="list"></div>
+      <div class="pager" id="shares-pager"></div>
+
+      <h2 class="sec">拍卖列表 <span class="count" id="auctions-count"></span></h2>
+      <div class="toolbar">
+        <select id="auctions-status">
+          <option value="">全部状态</option>
+          <option value="open">进行中</option>
+          <option value="sold">已成交</option>
+          <option value="unsold">流拍</option>
+          <option value="error">结算异常</option>
+          <option value="revoked">已撤回</option>
+        </select>
+        <button class="btn primary" id="auctions-refresh">刷新</button>
+      </div>
+      <div id="auctions-list" class="list"></div>
+      <div class="pager" id="auctions-pager"></div>
+    </section>
+  </main>
+</div>
+
+<div id="toast"></div>
+
+<script>
+(function () {
+  'use strict';
+
+  /* ==================== 基础配置 ==================== */
+  var BASE = '/api/ext/bcards100/admin';
+  var TOKEN_KEY = 'bcards_token';          /* 与 /bcards/ 网页共用同一个 localStorage 键 */
+
+  /* 日志类型的中文名（未知类型原样显示） */
+  var KIND_TEXT = {
+    draw: '抽卡', shop_buy: '买卡包', market_buy: '货架购买', favorite: '收藏',
+    share: '分享', gift: '领礼物', auction_create: '拍卖上架', auction_bid: '拍卖出价',
+    auction_settle: '拍卖结算', revoke_share: '撤销分享', revoke_auction: '撤回拍卖',
+    revoke_auction_error: '撤回异常', admin_denied: '越权访问'
+  };
+  var SHARE_STATUS_CLASS = { open: 'warn', claimed: 'ok', revoked: 'bad' };
+  var AUCTION_STATUS_CLASS = { open: 'info', sold: 'ok', unsold: 'warn', error: 'bad', revoked: 'bad' };
+
+  var state = {
+    token: '',
+    openid: '',
+    economy: false,
+    tab: 'players',
+    players: { q: '', page: 0, size: 20 },
+    detail: {},                            /* user_id -> {q, page, open} */
+    logs: { kind: '', page: 0, size: 30 },
+    shares: { status: '', page: 0, size: 20 },
+    auctions: { status: '', page: 0, size: 20 }
+  };
+
+  /* ==================== 小工具 ==================== */
+  function $(id) { return document.getElementById(id); }
+
+  function esc(value) {
+    return String(value === null || value === undefined ? '' : value)
+      .replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
+      .replace(/"/g, '&quot;').replace(/'/g, '&#39;');
+  }
+
+  function toast(message, kind) {
+    var el = $('toast');
+    el.textContent = String(message || '');
+    el.className = 'show ' + (kind || '');
+    clearTimeout(toast._timer);
+    toast._timer = setTimeout(function () { el.className = ''; }, 4200);
+  }
+
+  function kindText(kind) { return KIND_TEXT[kind] || kind || '—'; }
+
+  function tag(text, cls) {
+    return '<span class="tag ' + (cls || '') + '">' + esc(text) + '</span>';
+  }
+
+  function cell(label, value, wide) {
+    return '<div class="cell' + (wide ? ' wide' : '') + '"><span class="k">' + esc(label) +
+      '</span><span class="v">' + value + '</span></div>';
+  }
+
+  function pager(el, payload, onGo) {
+    var page = Number(payload.page || 0);
+    var pages = Math.max(1, Number(payload.pages || 1));
+    var total = Number(payload.total || 0);
+    el.innerHTML = '';
+    var prev = document.createElement('button');
+    prev.className = 'btn'; prev.textContent = '上一页'; prev.disabled = page <= 0;
+    prev.onclick = function () { onGo(page - 1); };
+    var next = document.createElement('button');
+    next.className = 'btn'; next.textContent = '下一页'; next.disabled = page >= pages - 1;
+    next.onclick = function () { onGo(page + 1); };
+    var info = document.createElement('span');
+    info.className = 'info';
+    info.textContent = '第 ' + (page + 1) + '/' + pages + ' 页 · 共 ' + total + ' 条';
+    var spacer = document.createElement('span'); spacer.className = 'spacer';
+    el.appendChild(prev); el.appendChild(next); el.appendChild(spacer); el.appendChild(info);
+  }
+
+  /* ==================== token / 请求 ==================== */
+  function urlToken() {
+    /* 支持 ?token= 与 #token=（与 /bcards/ 网页同口径），拿到就存进 localStorage 并抹掉 */
+    var token = '';
+    try {
+      var search = window.location.search || '';
+      var match = /[?&]token=([^&]+)/.exec(search);
+      if (match) token = decodeURIComponent(match[1]);
+      if (!token) {
+        var hash = window.location.hash || '';
+        if (hash.indexOf('#token=') === 0) token = decodeURIComponent(hash.slice(7));
+      }
+    } catch (e) { token = ''; }
+    return String(token || '').trim();
+  }
+
+  function readToken() {
+    var token = urlToken();
+    if (token) {
+      try { window.localStorage.setItem(TOKEN_KEY, token); } catch (e) { /* 隐私模式 */ }
+      try {
+        var clean = window.location.pathname + window.location.search
+          .replace(/([?&])token=[^&]*&?/, '$1').replace(/[?&]$/, '');
+        window.history.replaceState(null, '', clean + window.location.hash.replace(/#token=.*/, ''));
+      } catch (e) { /* 忽略 */ }
+      return token;
+    }
+    try { return String(window.localStorage.getItem(TOKEN_KEY) || '').trim(); } catch (e) { return ''; }
+  }
+
+  function saveToken(token) {
+    state.token = token;
+    try { window.localStorage.setItem(TOKEN_KEY, token); } catch (e) { /* 忽略 */ }
+  }
+
+  /** 统一请求：带 token、解析 JSON、把 401/403 变成可判断的错误对象。 */
+  function request(path, options) {
+    options = options || {};
+    var headers = { 'Accept': 'application/json' };
+    if (state.token) headers['Authorization'] = 'Bearer ' + state.token;
+    var init = { method: options.method || 'GET', headers: headers, credentials: 'same-origin' };
+    if (options.body !== undefined) {
+      headers['Content-Type'] = 'application/json';
+      init.body = JSON.stringify(options.body);
+    }
+    return fetch(BASE + path, init).then(function (response) {
+      return response.text().then(function (text) {
+        var data = {};
+        try { data = text ? JSON.parse(text) : {}; } catch (e) { data = { error: text.slice(0, 200) }; }
+        if (!response.ok || data.ok === false) {
+          var error = new Error(data.error || ('请求失败（HTTP ' + response.status + '）'));
+          error.status = response.status;
+          error.reason = data.reason || '';
+          error.payload = data;
+          throw error;
+        }
+        return data;
+      });
+    });
+  }
+
+  /* ==================== 门禁页 ==================== */
+  function showGate(icon, title, text, tip, extraHtml) {
+    $('app').hidden = true;
+    $('gate').hidden = false;
+    $('gate-icon').textContent = icon;
+    $('gate-title').textContent = title;
+    $('gate-text').textContent = text || '';
+    $('gate-tip').textContent = tip || '';
+    $('gate-extra').innerHTML = extraHtml || '';
+  }
+
+  function showApp() {
+    $('gate').hidden = true;
+    $('app').hidden = false;
+  }
+
+  /** 统一的接口错误处理：403 → 整页无权访问；401 → 整页要登录；其它 → 顶部提示条。 */
+  function handleError(error) {
+    if (error && error.status === 403 && error.reason === 'forbidden') {
+      showGate('🚫', '无权访问：仅开发者可用',
+        '你的账号不在插件配置 admin.openids 的开发者白名单里，管理后台只对开发者开放。',
+        '如需开通，请让管理员把这个 openid 加进 data/config.yaml 的 admin.openids 列表。');
+      return true;
+    }
+    if (error && error.status === 401) {
+      showGate('🔑', '登录已失效', '请重新登录面板，并用 /登录 拿到的 token 打开本页。',
+        'token 就是私聊机器人发 /登录 后那条链接里的值（?token=…）。', tokenForm());
+      return true;
+    }
+    toast((error && error.message) || '请求失败', 'bad');
+    return false;
+  }
+
+  function tokenForm() {
+    return '<input id="gate-token" type="text" placeholder="粘贴登录 token（?token= 后面的那串）" ' +
+      'autocomplete="off" spellcheck="false">' +
+      '<button class="btn primary" id="gate-token-ok" style="width:100%">用这个 token 进入</button>';
+  }
+
+  function bindTokenForm() {
+    var input = $('gate-token'), btn = $('gate-token-ok');
+    if (!btn) return;
+    btn.onclick = function () {
+      var token = String(input.value || '').trim();
+      if (!token) { toast('请先粘贴 token', 'bad'); return; }
+      saveToken(token);
+      boot();
+    };
+  }
+
+  /* ==================== Tab 1：玩家 ==================== */
+  function loadPlayers(page) {
+    state.players.page = Math.max(0, Number(page || 0));
+    $('players-list').innerHTML = '<div class="loading">正在读取玩家…</div>';
+    var query = '?page=' + state.players.page + '&size=' + state.players.size +
+      '&q=' + encodeURIComponent(state.players.q || '');
+    request('/players' + query).then(function (data) {
+      state.economy = !!data.economy;
+      renderPlayers(data);
+    }).catch(function (error) {
+      if (handleError(error)) return;
+      $('players-list').innerHTML = '<div class="empty">读取失败</div>';
+    });
+  }
+
+  function renderPlayers(data) {
+    var list = $('players-list');
+    var items = data.items || [];
+    list.innerHTML = '';
+    if (!items.length) {
+      list.innerHTML = '<div class="empty">没有匹配的玩家（共 ' + Number(data.total || 0) + ' 人）</div>';
+    }
+    items.forEach(function (item) {
+      var row = document.createElement('div');
+      row.className = 'row click';
+      row.innerHTML =
+        '<div class="cells">' +
+        cell('玩家（掩码）', '<span class="mono">' + esc(item.uid_masked) + '</span>') +
+        cell('卡片数', esc(item.cards)) +
+        cell('等级', 'Lv.' + esc(item.level)) +
+        cell('金币', item.coins === null || item.coins === undefined
+          ? '<span class="tag">' + (state.economy ? '未知' : '无经济模块') + '</span>'
+          : esc(item.coins)) +
+        cell('最后活跃', esc(item.time)) +
+        '</div>';
+      row.onclick = function (event) {
+        if (event.target.closest('button, input, select, a')) return;   /* 详情里的控件不触发折叠 */
+        toggleDetail(row, item);
+      };
+      list.appendChild(row);
+    });
+    pager($('players-pager'), data, loadPlayers);
+  }
+
+  function toggleDetail(row, item) {
+    var box = row.querySelector('.detail');
+    if (box) { box.remove(); delete state.detail[item.user_id].open; return; }
+    var detail = document.createElement('div');
+    detail.className = 'detail';
+    detail.innerHTML =
+      '<div class="toolbar">' +
+      '<input type="search" class="detail-q" placeholder="按名字 / 编号搜索这个玩家的卡" autocomplete="off">' +
+      '<button class="btn detail-go">搜索</button>' +
+      '<button class="btn ghost detail-reset">重置</button>' +
+      '</div><div class="detail-list list"><div class="loading">正在读取卡牌…</div></div>' +
+      '<div class="pager detail-pager"></div>';
+    row.appendChild(detail);
+    state.detail[item.user_id] = { q: '', page: 0, open: true };
+    var input = detail.querySelector('.detail-q');
+    var go = function (page) {
+      state.detail[item.user_id].q = String(input.value || '').trim();
+      loadCards(item, detail, page || 0);
+    };
+    detail.querySelector('.detail-go').onclick = function () { go(0); };
+    detail.querySelector('.detail-reset').onclick = function () { input.value = ''; go(0); };
+    input.onkeydown = function (event) { if (event.key === 'Enter') { event.preventDefault(); go(0); } };
+    go(0);
+  }
+
+  function loadCards(player, detail, page) {
+    var info = state.detail[player.user_id] || (state.detail[player.user_id] = { q: '', page: 0 });
+    info.page = Math.max(0, Number(page || 0));
+    var box = detail.querySelector('.detail-list');
+    box.innerHTML = '<div class="loading">正在读取卡牌…</div>';
+    var query = '?id=' + encodeURIComponent(player.user_id) + '&page=' + info.page +
+      '&size=24&q=' + encodeURIComponent(info.q || '');
+    request('/player' + query).then(function (data) {
+      detail.querySelector('.detail-q').value = info.q || '';
+      renderCards(box, data, function (next) { loadCards(player, detail, next); });
+      pager(detail.querySelector('.detail-pager'), data, function (next) {
+        loadCards(player, detail, next);
+        detail.scrollIntoView({ block: 'nearest' });
+      });
+    }).catch(function (error) {
+      if (handleError(error)) return;
+      box.innerHTML = '<div class="empty">读取卡牌失败</div>';
+    });
+  }
+
+  function renderCards(box, data, onGo) {
+    var items = data.items || [];
+    box.innerHTML = '';
+    if (!items.length) {
+      box.innerHTML = '<div class="empty">' + (data.q ? '没有匹配的卡' : '这个玩家还没有卡') + '</div>';
+      return;
+    }
+    items.forEach(function (item) {
+      var row = document.createElement('div');
+      row.className = 'row';
+      var marks = '';
+      if (item.auctioning) marks += tag('拍卖中 #' + (item.auction_id || ''), 'info') + ' ';
+      if (item.favorite) marks += tag('已收藏', 'warn') + ' ';
+      row.innerHTML =
+        '<div class="row-head"><span class="name">' + esc(item.name) + '</span>' +
+        '<span class="grow"></span>' + tag(item.rarity || item.tier_label || 'N', 'warn') + '</div>' +
+        '<div class="cells">' +
+        cell('编号', '<span class="mono">' + esc(item.serial) + '</span>') +
+        cell('稀有度', esc(item.rarity || '—') + ' · ' + esc(item.tier_label || '')) +
+        cell('分数', esc(item.score)) +
+        cell('收藏序号', item.collect_index === null || item.collect_index === undefined
+          ? '—' : '#' + esc(item.collect_index)) +
+        cell('状态', marks || '—', true) +
+        '</div>';
+      box.appendChild(row);
+    });
+  }
+
+  /* ==================== Tab 2：日志 ==================== */
+  function fillKinds(kinds) {
+    var select = $('logs-kind');
+    var current = state.logs.kind || '';
+    select.innerHTML = '<option value="">全部类型</option>';
+    (kinds || []).forEach(function (item) {
+      var option = document.createElement('option');
+      option.value = item.kind;
+      option.textContent = kindText(item.kind) + '（' + item.count + '）';
+      select.appendChild(option);
+    });
+    select.value = current;
+  }
+
+  function loadLogs(page) {
+    state.logs.page = Math.max(0, Number(page || 0));
+    $('logs-list').innerHTML = '<div class="loading">正在读取日志…</div>';
+    var query = '?page=' + state.logs.page + '&size=' + state.logs.size +
+      '&kind=' + encodeURIComponent(state.logs.kind || '');
+    request('/logs' + query).then(function (data) {
+      fillKinds(data.kinds);
+      renderLogs(data);
+    }).catch(function (error) {
+      if (handleError(error)) return;
+      $('logs-list').innerHTML = '<div class="empty">读取失败</div>';
+    });
+  }
+
+  function renderLogs(data) {
+    var list = $('logs-list');
+    var items = data.items || [];
+    list.innerHTML = '';
+    if (!items.length) {
+      list.innerHTML = '<div class="empty">还没有日志</div>';
+    }
+    items.forEach(function (item) {
+      var row = document.createElement('div');
+      row.className = 'row';
+      var metaText = '';
+      try {
+        var pairs = Object.keys(item.meta || {}).map(function (key) {
+          return key + '=' + item.meta[key];
+        });
+        metaText = pairs.join(' · ');
+      } catch (e) { metaText = ''; }
+      row.innerHTML =
+        '<div class="row-head"><span class="name">' + esc(kindText(item.kind)) + '</span>' +
+        '<span class="grow"></span>' + tag('#' + esc(item.id), '') + '</div>' +
+        '<div class="cells">' +
+        cell('时间', esc(item.time || item.ts)) +
+        cell('类型', '<span class="mono">' + esc(item.kind) + '</span>') +
+        cell('操作者', '<span class="mono">' + esc(item.actor || '—') + '</span>') +
+        cell('对象', '<span class="mono">' + esc(item.target || '—') + '</span>') +
+        cell('详情', esc(item.detail || '—'), true) +
+        (metaText ? cell('附加', '<span class="mono">' + esc(metaText) + '</span>', true) : '') +
+        '</div>';
+      list.appendChild(row);
+    });
+    pager($('logs-pager'), data, loadLogs);
+  }
+
+  /* ==================== Tab 3：分享 & 拍卖 ==================== */
+  function loadShares(page) {
+    state.shares.page = Math.max(0, Number(page || 0));
+    $('shares-list').innerHTML = '<div class="loading">正在读取分享记录…</div>';
+    var query = '?page=' + state.shares.page + '&size=' + state.shares.size +
+      '&status=' + encodeURIComponent(state.shares.status || '');
+    request('/shares' + query).then(function (data) {
+      renderShares(data);
+    }).catch(function (error) {
+      if (handleError(error)) return;
+      $('shares-list').innerHTML = '<div class="empty">读取失败</div>';
+    });
+  }
+
+  function renderShares(data) {
+    var list = $('shares-list');
+    var items = data.items || [];
+    $('shares-count').textContent = '共 ' + Number(data.total || 0) + ' 条';
+    list.innerHTML = '';
+    if (!items.length) list.innerHTML = '<div class="empty">没有分享记录</div>';
+    items.forEach(function (item) {
+      var row = document.createElement('div');
+      row.className = 'row';
+      var status = item.status_text || item.status || '';
+      var button = '';
+      if (item.revocable) {
+        button = '<button class="btn danger">撤销分享</button>';
+      } else {
+        button = '<button class="btn" disabled>已撤销</button>';
+      }
+      row.innerHTML =
+        '<div class="row-head"><span class="name">' + esc(item.name || '未知卡牌') + '</span>' +
+        '<span class="grow"></span>' + tag(status, SHARE_STATUS_CLASS[item.status] || '') + '</div>' +
+        '<div class="cells">' +
+        cell('礼物码', '<span class="mono">' + esc(item.code) + '</span>', true) +
+        cell('卡牌', esc(item.name || '—') + '<br><span class="mono">' + esc(item.serial || item.card) + '</span>') +
+        cell('发起人', '<span class="mono">' + esc(item.sharer_masked) + '</span>') +
+        cell('领取人', item.claimer_masked
+          ? '<span class="mono">' + esc(item.claimer_masked) + '</span>' : '—') +
+        cell('分享时间', esc(item.time)) +
+        cell('领取时间', esc(item.claimed_time || '—')) +
+        '</div>';
+      var actions = document.createElement('div');
+      actions.className = 'toolbar';
+      actions.style.marginTop = '10px';
+      actions.innerHTML = button +
+        '<button class="btn ghost">复制礼物码</button>';
+      actions.querySelector('.btn.danger').onclick = function () { revokeShare(item, row); };
+      actions.querySelector('.btn.ghost').onclick = function () {
+        copyText(item.code, '礼物码已复制');
+      };
+      row.appendChild(actions);
+      list.appendChild(row);
+    });
+    pager($('shares-pager'), data, loadShares);
+  }
+
+  function loadAuctions(page) {
+    state.auctions.page = Math.max(0, Number(page || 0));
+    $('auctions-list').innerHTML = '<div class="loading">正在读取拍卖…</div>';
+    var query = '?page=' + state.auctions.page + '&size=' + state.auctions.size +
+      '&status=' + encodeURIComponent(state.auctions.status || '');
+    request('/auctions' + query).then(function (data) {
+      renderAuctions(data);
+    }).catch(function (error) {
+      if (handleError(error)) return;
+      $('auctions-list').innerHTML = '<div class="empty">读取失败</div>';
+    });
+  }
+
+  function renderAuctions(data) {
+    var list = $('auctions-list');
+    var items = data.items || [];
+    $('auctions-count').textContent = '共 ' + Number(data.total || 0) + ' 场';
+    list.innerHTML = '';
+    if (!items.length) list.innerHTML = '<div class="empty">没有拍卖记录</div>';
+    items.forEach(function (item) {
+      var row = document.createElement('div');
+      row.className = 'row';
+      var status = item.status_text || item.status || '';
+      var bidText = item.top_bid
+        ? esc(item.top_bid) + ' 金币（' + esc(item.top_bidder_masked) + '）'
+        : '<span class="tag">无人出价</span>';
+      var button = item.revocable
+        ? '<button class="btn danger">撤回拍卖</button>'
+        : '<button class="btn" disabled>不可撤回</button>';
+      row.innerHTML =
+        '<div class="row-head"><span class="name">#' + esc(item.id) + ' · ' +
+        esc(item.name || '未知卡牌') + '</span>' +
+        '<span class="grow"></span>' + tag(status, AUCTION_STATUS_CLASS[item.status] || '') + '</div>' +
+        '<div class="cells">' +
+        cell('卡牌', esc(item.name || '—') + '<br><span class="mono">' + esc(item.serial || item.pack) + '</span>') +
+        cell('卖家', '<span class="mono">' + esc(item.uid_masked) + '</span>') +
+        cell('起拍价', esc(item.start_price)) +
+        cell('最高出价', bidText) +
+        cell('结束时间', esc(item.ends_time)) +
+        cell('状态', esc(status)) +
+        '</div>';
+      var actions = document.createElement('div');
+      actions.className = 'toolbar';
+      actions.style.marginTop = '10px';
+      actions.innerHTML = button;
+      actions.querySelector('.btn.danger').onclick = function () { revokeAuction(item, row); };
+      row.appendChild(actions);
+      list.appendChild(row);
+    });
+    pager($('auctions-pager'), data, loadAuctions);
+  }
+
+  /* ==================== 撤销（二次确认写清后果） ==================== */
+  function revokeShare(item, row) {
+    var claimed = item.status === 'claimed';
+    var lines = [
+      '确认取消这个分享？',
+      '',
+      '礼物码：' + item.code,
+      '卡牌：' + (item.name || '未知卡牌') + '（' + (item.serial || item.card) + '）',
+      '发起人：' + item.sharer_masked + (claimed ? '，已被 ' + item.claimer_masked + ' 领取' : '，还没人领取'),
+      '',
+      '后果：',
+      claimed
+        ? '· 会从领取者的收藏里收回这张卡，并退回原分享者；'
+        : '· 这张卡会退回原分享者；',
+      '· 该礼物码立即失效（别人再用它领取会失败）；',
+      '· 此操作不可撤销。'
+    ];
+    if (!window.confirm(lines.join('\n'))) return;
+    var btn = row.querySelector('.btn.danger');
+    if (btn) { btn.disabled = true; btn.textContent = '正在撤销…'; }
+    request('/revoke/share', { method: 'POST', body: { code: item.code } }).then(function (data) {
+      toast('已取消分享：' + (data.detail && data.detail.card ? data.detail.card : item.card) +
+        ' 已退回原分享者', 'ok');
+      loadShares(state.shares.page);
+    }).catch(function (error) {
+      if (handleError(error)) return;
+      if (error.reason === 'already_revoked') {
+        toast('这个礼物码已经撤销过了（重复撤销不会重复退卡）', 'bad');
+        loadShares(state.shares.page);
+        return;
+      }
+      if (btn) { btn.disabled = false; btn.textContent = '撤销分享'; }
+    });
+  }
+
+  function revokeAuction(item, row) {
+    var hasBid = Number(item.top_bid || 0) > 0;
+    var lines = [
+      '确认撤回这场拍卖？',
+      '',
+      '拍卖 #' + item.id + ' · ' + (item.name || '未知卡牌') + '（' + (item.serial || item.pack) + '）',
+      '卖家：' + item.uid_masked,
+      hasBid
+        ? '当前最高出价：' + item.top_bid + ' 金币（' + item.top_bidder_masked + '）'
+        : '当前还没有人出价',
+      '',
+      '后果：',
+      hasBid
+        ? '· 会把 ' + item.top_bid + ' 金币退回给最高出价者；'
+        : '· 没有出价，不涉及金币；',
+      '· 这张卡会退回卖家收藏；',
+      '· 拍卖立即结束，之后不能再出价；',
+      '· 此操作不可撤销（钱和卡当场结算完毕）。'
+    ];
+    if (hasBid && !state.economy) {
+      lines.push('', '注意：当前没有经济模块，退款无法执行，这次撤回会被整体拒绝。');
+    }
+    if (!window.confirm(lines.join('\n'))) return;
+    var btn = row.querySelector('.btn.danger');
+    if (btn) { btn.disabled = true; btn.textContent = '正在撤回…'; }
+    request('/revoke/auction', { method: 'POST', body: { id: item.id } }).then(function (data) {
+      var refund = (data.detail && data.detail.refund) || 0;
+      toast('已撤回拍卖 #' + item.id + '：卡已退回卖家' +
+        (refund ? '，买家已退 ' + refund + ' 金币' : ''), 'ok');
+      loadAuctions(state.auctions.page);
+    }).catch(function (error) {
+      if (handleError(error)) return;
+      if (error.reason === 'already_settled') {
+        toast('这场拍卖已经结算/撤回过，不能再撤回', 'bad');
+        loadAuctions(state.auctions.page);
+        return;
+      }
+      if (btn) { btn.disabled = false; btn.textContent = '撤回拍卖'; }
+    });
+  }
+
+  function copyText(text, okMessage) {
+    var value = String(text || '');
+    if (!value) return;
+    if (navigator.clipboard && navigator.clipboard.writeText) {
+      navigator.clipboard.writeText(value).then(function () {
+        toast(okMessage || '已复制', 'ok');
+      }).catch(function () { window.prompt('手动复制：', value); });
+      return;
+    }
+    window.prompt('手动复制：', value);
+  }
+
+  /* ==================== Tab 切换 ==================== */
+  function switchTab(tab) {
+    state.tab = tab;
+    var buttons = document.querySelectorAll('.tabs button');
+    for (var i = 0; i < buttons.length; i++) {
+      buttons[i].className = (buttons[i].getAttribute('data-tab') === tab) ? 'on' : '';
+    }
+    $('tab-players').hidden = tab !== 'players';
+    $('tab-logs').hidden = tab !== 'logs';
+    $('tab-goods').hidden = tab !== 'goods';
+    if (tab === 'players' && !$('players-list').childNodes.length) loadPlayers(0);
+    if (tab === 'logs' && !$('logs-list').childNodes.length) loadLogs(0);
+    if (tab === 'goods') {
+      if (!$('shares-list').childNodes.length) loadShares(0);
+      if (!$('auctions-list').childNodes.length) loadAuctions(0);
+    }
+  }
+
+  /* ==================== 启动 ==================== */
+  function boot() {
+    showGate('⏳', '正在校验身份…', '正在核对面板登录态与开发者白名单。');
+    if (!state.token) state.token = readToken();
+    if (!state.token) {
+      showGate('🔑', '需要登录 token',
+        '本页只对开发者开放。请先在 QQ 私聊里给机器人发 /登录，' +
+        '再点它回复的链接（或在地址栏加上 ?token=…）。',
+        'token 与网页版共用，不用另外记密码。', tokenForm());
+      bindTokenForm();
+      return;
+    }
+    request('/whoami').then(function (data) {
+      if (!data.admin) {
+        showGate('🚫', '无权访问：仅开发者可用', '你的账号不在开发者白名单里。');
+        return;
+      }
+      state.openid = data.openid || '';
+      state.economy = !!data.economy;
+      $('who-openid').textContent = state.openid || '—';
+      showApp();
+      loadPlayers(0);
+    }).catch(function (error) {
+      if (handleError(error)) { bindTokenForm(); return; }
+      showGate('⚠️', '读取身份失败', (error && error.message) || '请稍后重试');
+    });
+  }
+
+  /* 事件绑定 */
+  document.querySelectorAll('.tabs button').forEach(function (button) {
+    button.onclick = function () { switchTab(button.getAttribute('data-tab')); };
+  });
+  $('players-search').onclick = function () {
+    state.players.q = String($('players-q').value || '').trim();
+    loadPlayers(0);
+  };
+  $('players-q').onkeydown = function (event) {
+    if (event.key === 'Enter') { event.preventDefault(); $('players-search').onclick(); }
+  };
+  $('players-reset').onclick = function () {
+    $('players-q').value = '';
+    state.players.q = '';
+    loadPlayers(0);
+  };
+  $('logs-kind').onchange = function () {
+    state.logs.kind = $('logs-kind').value || '';
+    loadLogs(0);
+  };
+  $('logs-refresh').onclick = function () { loadLogs(state.logs.page); };
+  $('shares-status').onchange = function () {
+    state.shares.status = $('shares-status').value || '';
+    loadShares(0);
+  };
+  $('shares-refresh').onclick = function () { loadShares(state.shares.page); };
+  $('auctions-status').onchange = function () {
+    state.auctions.status = $('auctions-status').value || '';
+    loadAuctions(0);
+  };
+  $('auctions-refresh').onclick = function () { loadAuctions(state.auctions.page); };
+
+  boot();
+})();
+</script>
+</body>
+</html>

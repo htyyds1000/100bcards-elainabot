@@ -332,6 +332,12 @@ async def _settle_loop() -> None:
 async def _start_settle_loop() -> None:
     """插件加载：起后台结算任务。"""
     global _settle_task
+    # 测试环境（pytest）不要起后台循环：它会一直挂着事件循环，让整套用例卡死
+    import os as _os
+    if _os.environ.get('PYTEST_CURRENT_TEST') or _os.environ.get('BCARDS_NO_LOOP'):
+        return
+    if interval() <= 0:
+        return
     if _settle_task is None or _settle_task.done():
         _settle_task = asyncio.create_task(_settle_loop())
         runtime.log.info(f'拍卖行后台结算已启动（每 {interval()} 秒扫一次）')

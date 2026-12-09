@@ -22,7 +22,7 @@ from core.message.event import INTERACTION_CREATE
 from core.plugin.decorators import handler
 
 from .. import runtime
-from ..game import api
+from ..game import api, audit
 from ..render import service
 from . import buttons, texts
 
@@ -623,6 +623,8 @@ async def act_favorite(event, query: str | None = None):
             image = await _notice(texts.FAV_TITLE, [texts.FAV_NOT_OWNED])
             return await _send(event, image=image, caption=texts.FAV_TITLE,
                                body=texts.FAV_NOT_OWNED, buttons_rows=buttons.main_menu())
+        audit.log('favorite', actor=uid, target=key,
+                  detail='加入收藏夹' if state else '移出收藏夹', favorite=bool(state))
         found = await _run(api.find_card, uid, key)
         person = found.get('person') or {}
         decorated = await _run(_decorate, person, await _run(_save_of, uid))
@@ -843,27 +845,53 @@ async def act_gift(event, code: str | None = None, source: str | None = None):
                 body='\n'.join(lines), buttons_rows=buttons.card_menu())
 
 
+#: 分享失败原因码 → 友好文案（``texts`` 里取，缺的走通用失败）
+SHARE_REASON_TEXTS = {
+    'auctioning': 'SHARE_AUCTIONING',
+    'not_owned': 'SHARE_NOT_OWNED',
+    'invalid': 'SHARE_INVALID',
+    'pending': 'SHARE_PENDING',
+    'encode': 'SHARE_FAILED',
+    'store': 'SHARE_ROLLBACK',
+    'error': 'SHARE_FAILED',
+}
+
+
 async def act_share(event, serial: str | None = None):
-    """分享卡：生成 600×800 分享卡 + 礼物码。"""
-    profile = await _run(api.profile, _uid(event))
-    person = None
-    if serial:
-        found = await _run(api.find_card, _uid(event), serial)
-        person = found.get('person')
-    if person is None:
-        person = profile.get('best')
-    if person is None:
-        image = await _notice(texts.SHARE_TITLE, [texts.SHARE_NO_CARD])
+    """分享卡 = **把这张卡送出去**：生成 600×800 分享卡 + 礼物码，卡立刻移出图鉴。"""
+    if not serial:
+        lines = [texts.SHARE_USAGE, texts.SHARE_WARN]
+        image = await _notice(texts.SHARE_TITLE, lines)
         return await _send(event, image=image, caption=texts.SHARE_TITLE,
-                           body=texts.SHARE_NO_CARD, buttons_rows=buttons.main_menu())
-    code = await _run(api.share_code, _uid(event), person)
+                           body='\n'.join([texts.SHARE_TITLE] + lines),
+                           buttons_rows=buttons.main_menu())
+    result = await _run(api.share_card, _uid(event), serial)
+    person = result.get('person')
+    if not result.get('ok'):
+        reason = str(result.get('reason') or '')
+        line = getattr(texts, SHARE_REASON_TEXTS.get(reason, 'SHARE_FAILED'), texts.SHARE_FAILED)
+        lines = [line]
+        if person is None and reason == 'invalid':
+            lines.append(texts.SHARE_USAGE)
+        image = await _notice(texts.SHARE_TITLE, lines)
+        return await _send(event, image=image, caption=texts.SHARE_TITLE,
+                           body='\n'.join([texts.SHARE_TITLE] + lines),
+                           buttons_rows=buttons.main_menu())
+    code = result.get('code') or ''
+    person = person or {}
+    # 卡已经从存档里移出了：分享图用"移出前"的卡面与收藏序号，不再回读存档
     try:
         image = await _run(service.render_share_png, person, code or None)
     except Exception:
         runtime.log.exception('分享卡渲染失败')
         image = await _notice(texts.SHARE_TITLE, [_card_summary(person)])
-    lines = [texts.SHARE_HINT]
-    lines.append(texts.SHARE_CODE.format(code=code) if code else texts.SHARE_NO_CODE)
+    lines = [texts.SHARE_TRANSFERRED]
+    if code:
+        lines.append(texts.SHARE_HINT)
+        lines.append(texts.SHARE_CODE.format(code=code))
+    else:
+        lines.append(texts.SHARE_NO_CODE)
+    lines.append(texts.SHARE_REMAIN.format(total=result.get('total') or 0))
     await _send(event, image=image, caption=_card_summary(person),
                 body='\n'.join([texts.SHARE_TITLE] + lines),
                 buttons_rows=buttons.card_menu(texts.serial_of(person)))
@@ -1020,7 +1048,7 @@ async def cmd_packs(event, match):
     await act_packs(event, int(match.group(1) or 0))
 
 
-@handler(r'^/?(?:市场|商店|market)$', name='市场', desc='15 分钟市场货架')
+@handler(r'^/?(?:市场|market)$', name='市场', desc='15 分钟市场货架')
 @_guard
 async def cmd_market(event, match):
     await act_market(event)

@@ -27,7 +27,6 @@ DEFAULT_CONFIG = {
         'share_width': 600,
         'show_collect_index': True,
         'show_level': False,
-        'talent_rows': 0,
         'cache_mb': 64,
     },
     'gameplay': {
@@ -52,6 +51,26 @@ DEFAULT_CONFIG = {
         # 没配置的卡包按档位默认价兜底（见 game/shop.DEFAULT_PRICES）
         'prices': {},
     },
+    # 抽卡安全（S1：随机数租约 + 服务端回放验算，方案见 docs/PLAN_SECURE.md）
+    'security': {
+        # 抽卡随机数租约的有效期（秒）：网页领到 seed 后应在这段时间内开包并上传存档
+        'lease_ttl': 300,
+        # 严格模式：true 时"无法判定"的写回（租约无法回放、无租约但存档异常增长）直接拒绝；
+        # false（S1 上线初期默认）只写 suspicious / cheat_rejected 日志并放行，便于先观察
+        'strict': False,
+        # 无租约写回时：卡包总数净增超过这个值就记一条 suspicious（0 = 任何净增都记）
+        'suspicious_packs': 0,
+        # 无租约写回时：收藏净增超过这个值就记一条 suspicious（0 = 任何净增都记）
+        'suspicious_keys': 0,
+        # S2（存档增量校验，见 game/validate.py）：单次上传允许的 draws 增量上限，
+        # 超过的部分按这个值算（防止"改 localStorage 把开包数刷到 999999"再换卡）
+        'max_draw_delta': 50,
+        # 每次钳制都记一条 save_corrected 审计日志（谁被削了什么），排查用
+        'log_violations': True,
+        # 过渡期放宽：服务端还没有抽卡租约记账（S1）时，把本次 draws 的合法增量
+        # 也算进"哪些卡是服务端认的"。S1 的抽卡结算开始记账后自动失效。
+        'draw_slack': True,
+    },
     'auction': {
         # 拍卖时长（小时，1~168）：默认 24 小时（86400 秒）
         'hours': 24,
@@ -61,6 +80,11 @@ DEFAULT_CONFIG = {
         'fee_rate': 0.0,
         # 后台结算任务的扫描间隔（秒）
         'interval': 60,
+    },
+    # 管理后台（``/api/ext/bcards100/admin/**``）允许访问的开发者 openid 白名单。
+    # 除了面板登录态之外**必须**再命中这里；空列表 = 谁都不能用（后台显示"无权访问"）。
+    'admin': {
+        'openids': ['471BF80F2980B9BFD1B9A5E712ECA413'],
     },
     'owner_only_admin': True,
 }
@@ -74,7 +98,6 @@ CONFIG_COMMENTS = {
         'share_width': '分享卡宽度（像素），原版 600',
         'show_collect_index': '卡面是否显示收藏序号（同人同月龄只算一张）',
         'show_level': '卡面是否显示等级标记',
-        'talent_rows': '天赋最多显示几行，0 表示不限制',
         'cache_mb': '图片缓存上限（MB），同时约束内存与磁盘缓存',
     },
     'gameplay': {
@@ -110,12 +133,31 @@ CONFIG_COMMENTS = {
             '黄金/名人 1200、前世/同名 60）'
         ),
     },
+    'security': {
+        '__desc__': '抽卡与存档安全（S1 随机数租约 + 回放 / S2 存档增量校验）',
+        'lease_ttl': '抽卡随机数租约的有效期（秒）：网页领到 seed 后应在这段时间内开包并上传存档',
+        'strict': (
+            '严格模式：true 时任何"无法解释的存档增量"（多出来的卡/包/等级/宝箱…）'
+            '直接拒绝写库并回权威存档；false（默认）只按服务端重算的值修正并记审计日志'
+        ),
+        'suspicious_packs': '无租约写回时，卡包总数净增超过这个值就记一条 suspicious 日志（0 = 任何净增都记）',
+        'suspicious_keys': '无租约写回时，收藏净增超过这个值就记一条 suspicious 日志（0 = 任何净增都记）',
+        'max_draw_delta': '单次上传允许的 draws 增量上限（超出部分按这个值算），默认 50',
+        'log_violations': '每次修正存档都记一条 save_corrected 审计日志（谁被削了什么）',
+        'draw_slack': '过渡期放宽：服务端还没有抽卡租约记账时，把本次 draws 的合法增量也算进"服务端认的卡"',
+    },
     'auction': {
         '__desc__': '拍卖行（金币；依赖框架 modules/economy，缺模块时拍卖不可用）',
-        'hours': '拍卖时长（小时，1~168，默认 24 小时 = 86400 秒）',
-        'min_step': '每次加价的最小幅度（金币，默认 1）',
+        'hours': '拍卖时长（小时，1~168，默认 24 小时 = 86400 秒）',        'min_step': '每次加价的最小幅度（金币，默认 1）',
         'fee_rate': '成交税，0.05 表示抽 5%（默认 0 不收税）',
         'interval': '后台结算任务的扫描间隔（秒，默认 60）',
+    },
+    'admin': {
+        '__desc__': '管理后台（网页面板里的「1000亿分之一 · 管理」页）',
+        'openids': (
+            '允许访问管理后台的开发者 openid 白名单（列表）；除了面板登录态之外必须'
+            '再命中这里，不在名单里的一律 403。留空列表 = 谁都不能用'
+        ),
     },
     'owner_only_admin': '/设置 /导出 等管理指令是否仅机器人主人可用',
 }

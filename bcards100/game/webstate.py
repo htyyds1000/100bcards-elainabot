@@ -7,9 +7,12 @@
 一次回写悄悄盖掉机器人刚抽到的卡，``POST /state`` 必须带上**上次读到的
 revision**，服务端做乐观锁：
 
-* 带对了 → 写回并 ``revision + 1``；
-* 带错了 → 返回 ``(False, 最新存档)``，由 ``handlers/web.py`` 变成 409，
-  bridge 收到 409 就用服务端的最新存档覆盖本地并刷新页面。
+* 带对了 → 写库前再做一遍 **S2 的增量校验**（:mod:`game.validate`：
+  服务端账本 ``game.ledger`` 做上限、派生字段服务端重算），校验不过时按
+  ``security.strict`` 决定"写修正后的存档"还是"拒绝并回权威存档"；
+  通过后写回并 ``revision + 1``；
+* 带错了（或 strict 下校验不过）→ 返回 ``(False, 最新存档)``，由 ``handlers/web.py``
+  变成 409，bridge 收到 409 就用服务端的最新存档覆盖本地并刷新页面。
 
 revision 存在存档库自己的 ``meta`` 表里（键 = ``web_revision:<openid>``），
 因此和存档同库同事务域，不需要第二份数据。
@@ -114,11 +117,61 @@ def get_state(openid) -> dict:
         return {'save': save, 'revision': _read_revision(key)}
 
 
+# ---------------------------------------------------------------------------
+# S2：上传存档的增量校验（实现在 game/validate.py，这里只负责"出错也不能连累存档"）
+# ---------------------------------------------------------------------------
+
+
+def _validate(key: str, incoming: dict, authoritative: dict) -> dict:
+    """跑一遍 :func:`game.validate.validate_upload`；任何内部异常都退化成"原样放行"。"""
+    try:
+        from . import validate as validate_module
+        outcome = validate_module.validate_upload(key, incoming, authoritative)
+        if isinstance(outcome, dict) and isinstance(outcome.get('save'), dict):
+            # 宽松模式（默认 security.strict=false）：只记录违规，**绝不修改存档**。
+            # 校验规则仍在打磨期，宁可放过也不能误删玩家合法抽到的卡/包。
+            try:
+                strict = bool(runtime.config_get('security.strict', False))
+            except Exception:
+                strict = False
+            if not strict and outcome.get('violations'):
+                runtime.log.warning(
+                    f'存档校验发现异常但未修正（strict=false）：{key} '
+                    f'{_violation_text(outcome.get("violations"))}'
+                )
+                return {'ok': True, 'reason': None, 'save': incoming,
+                        'violations': outcome.get('violations') or []}
+            return outcome
+        runtime.log.warning(f'存档校验返回了意外的结果（{key}），本次按原样放行')
+    except Exception as error:
+        runtime.log.warning(f'存档校验异常（{key}），本次按原样放行：{error}')
+    return {'ok': True, 'reason': None, 'save': incoming, 'violations': []}
+
+
+def _violation_text(violations) -> str:
+    """把 violations 拼成一句中文说明（日志用）。"""
+    try:
+        from . import validate as validate_module
+        return validate_module.violation_text(violations)
+    except Exception:
+        return str(violations)[:200]
+
+
+def _snapshot_baseline(key: str, save: dict) -> None:
+    """把刚被接受的存档记成账本基线（S2 的下一次校验从这里切时间点）。"""
+    try:
+        from . import ledger
+        ledger.snapshot_baseline(key, save)
+    except Exception as error:
+        runtime.log.warning(f'写账本基线失败（{key}）：{error}')
+
+
 def put_state(openid, save, revision) -> tuple[bool, dict | None]:
-    """带乐观锁地写回存档。
+    """带乐观锁地写回存档（写库前先做 S2 的增量校验）。
 
     返回 ``(True, None)`` 表示写成功（revision 已 +1）；
-    返回 ``(False, 最新存档)`` 表示 revision 对不上，调用方应回 409。
+    返回 ``(False, 最新存档)`` 表示拒绝写库，调用方应回 409 —— 两种情况：
+    revision 对不上（乐观锁），或 ``security.strict=true`` 下存档增量非法。
     """
     key = _uid(openid)
     try:
@@ -130,10 +183,25 @@ def put_state(openid, save, revision) -> tuple[bool, dict | None]:
         if want != current:
             return False, store.get_save(key)
         normalized = _normalize(save)
-        if isinstance(normalized, dict):
-            normalized['updatedAt'] = _now_ms()  # 落库时间以服务端为准
-        store.put_save(key, normalized)
+        if not isinstance(normalized, dict):
+            normalized = {}
+        # ---- S2：服务端账本 + 派生字段重算的增量校验 ----
+        authoritative = store.get_save(key)
+        outcome = _validate(key, normalized, authoritative)
+        if not outcome.get('ok'):
+            # strict 模式：有 violation 就拒绝写库，把权威存档交回 HTTP 层（→ 409）
+            runtime.log.warning(
+                f'拒绝非法存档写回（{key}）：{outcome.get("reason")} / '
+                f'{_violation_text(outcome.get("violations"))}'
+            )
+            return False, authoritative
+        corrected = outcome.get('save')
+        if not isinstance(corrected, dict):
+            corrected = normalized
+        corrected['updatedAt'] = _now_ms()  # 落库时间以服务端为准
+        store.put_save(key, corrected)
         _write_revision(key, current + 1)
+        _snapshot_baseline(key, corrected)
         return True, None
 
 

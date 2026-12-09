@@ -65,7 +65,60 @@
 * 原版解码在浏览器主线程；这里放线程池，并且加了超时与体积上限。
 * 相机拍的巨图（> 8MB）会被直接放弃（原版无上限，但内存不受限的场景不一样）。
 
-## 3. 前世回忆 / 同名之缘（原版 `save.pastLives` / `save.nameOverrides`）
+## 3. 分享 = 转移（原版「分享卡」只是复制一张）
+
+**口径变了：分享就是送出。** 原版 `giftSeal()` 生成礼物码之后，分享者的收藏一张不少
+（同一张卡可以被无限复制出去）；本插件的 `/分享` 是**转移**——码生成的那一刻，
+这张卡就离开分享者的图鉴了，对方领到之后才归他。
+
+```
+/分享 0017252811549-0329     # 编号 / id:age 都认
+/分享                        # 不带参数只回用法（不会自动挑卡，避免误送）
+```
+
+成功回复固定是这几行（验收要求"已从图鉴移出"必须出现）：
+
+```
+💌 分享卡（送出这张卡）
+⚠️ 这张卡已经从你的图鉴移出，把礼物码/图片发给对方后，他将获得这张卡
+把图片发出去，或者把下面的礼物码发给朋友。
+礼物码：DW83F-D9H8U-K6G5T-AXWRZ-K2U5U
+你的图鉴还剩 N 张
+```
+
+| 项 | 原版 | 本插件 |
+| --- | --- | --- |
+| 分享后分享者的卡 | 还在（只是复制一份） | **立刻移出图鉴**（`save['keys']` 删掉这个 `id:age`） |
+| 连带清理 | — | `cardWishes` / `nameOverrides` / `favorites` / `pastLives` 里同一卡键的条目一起删（否则以后重新抽到同一张卡会继承上一个主人的标签） |
+| 领取方 | `redeemGift` 把卡加进自己收藏 | **完全一致**（`api.claim_gift`；每日上限 / 重复卡 / 愿望 / 等级充能都不变） |
+| 码没人领 | 无所谓（分享者的卡还在） | 这张卡就**悬空消失**——语义上确实已经送出去了，不做回收 |
+| 拍卖中的卡 | 原版没有拍卖行 | **拒绝分享**（`reason='auctioning'`）：卡已经交给拍卖行，不能同时又送人 |
+| 有效期 | 码里只有卡的身份信息，不含时间戳 | **礼物码 30 天内有效**（约定口径；服务端不记过期也不回收，超期的码对方仍可能领成功，所以别把码长期挂在公开群里） |
+
+一致性（`game/api.share_card`）：
+
+* 生成礼物码与移除分享者的卡在**同一个** `store.with_lock(sender)` 里完成，
+  并发点击不会出现"码生成了、卡还在"；
+* **写库失败必定回滚**：`put_save()` 抛异常时用 `collection.restore_card()` 把卡按原
+  位置放回（连同愿望/改名/收藏/前世），返回 `reason='store'`，用户看到的是
+  「礼物码没能保存成功，这张卡已经放回你的图鉴了」；
+* 失败原因码：`invalid`（编号认不出）/ `not_owned`（图鉴里没有这张卡）/
+  `auctioning`（正在拍卖）/ `pending`（礼物码模块未就绪）/ `encode`（编码失败）/
+  `store`（落库失败已回滚）/ `error`（收藏模块缺失，整条分享取消，卡不动）。
+  文案全在 `handlers/texts.py` 的 `SHARE_*` 常量里。
+
+代码位置：
+
+* `game/api.py::share_card(user_id, uid) -> dict` —— 「转移」的唯一入口
+  （`share_code()` 保留为旧接口，只返回码字符串，**同样是送出**）；
+* `game/collection.py::remove_card(save, key) -> undo` / `restore_card(save, undo)` ——
+  移出与回滚的一对纯函数（`undo` 记着原位置，回滚后收藏顺序不变）；
+* `handlers/commands.py::act_share` —— 出分享图 + 文案；`handlers/share.py` 只管正则。
+
+> `/分享` 不带参数**不会**再自动挑一张卡（旧版会拿分数最高的那张），免得手滑把
+> 最好的卡送出去；礼物/分享按钮 `bc:share` 走的也是这条恒定口径。
+
+## 4. 前世回忆 / 同名之缘（原版 `save.pastLives` / `save.nameOverrides`）
 
 原版口径（源码 10899~11030、11190~11210 行）：
 
@@ -107,7 +160,7 @@
 `game/collection.py` 的 `_record_name` 调用处与 `handlers/commands.act_recall/act_namesake`，
 存档格式不用动（`pastLives` / `nameOverrides` 字段名与原版一致）。
 
-## 4. 图鉴排序与筛选
+## 5. 图鉴排序与筛选
 
 原版图鉴：稀有度筛选（全部 / N / R / SR / SSR / UR）+ 收藏筛选 + 滚动浏览。
 
@@ -141,7 +194,7 @@ bc:fav:1              # 按钮：收藏夹第 2 页
   （否则总入口会把 `bc:sort:…` 当成"未知按钮"回一句"参数格式不对"）。
 * 原版没有"排序"UI（只有稀有度筛选 + 收藏筛选）；排序是本插件为"卡多了以后怎么翻"补的。
 
-## 5. 校验方式
+## 6. 校验方式
 
 ```bash
 cd /home/dsh/100cards/elainabot
@@ -158,9 +211,18 @@ python3 plugins/bcards100/tools/dev_run.py --uid dev-feat \
 
 # 自动化用例（含图片 → 礼物码的整条链路，34 条）
 PYTHONPATH=/home/dsh/xiuxian/.pylibs python3 -m pytest plugins/bcards100/tests/test_features.py -q
+
+# 分享 = 转移（11 条：移除 + 连带清理 / 拍卖中拒绝 / 对方领取 / 重复领 / 非法编号 / 回滚）
+PYTHONPATH=/home/dsh/xiuxian/.pylibs python3 -m pytest plugins/bcards100/tests/test_share_transfer.py -q
+
+# 手动验一遍"分享后图鉴少一张"（用临时数据目录，别污染真实存档）
+python3 plugins/bcards100/tools/dev_run.py --uid dev-share --data-dir /tmp/devrun_share \
+  --cmd "/抽卡"          # 先记下抽到的编号
+python3 plugins/bcards100/tools/dev_run.py --uid dev-share --data-dir /tmp/devrun_share \
+  --cmd "/分享 <编号>" --cmd "/图鉴"    # 回复里有"已从图鉴移出"，图鉴数量 -1
 ```
 
-## 6. 已知遗留（都不在本轮可改的文件里）
+## 7. 已知遗留（都不在本轮可改的文件里）
 
 1. **`api.binder()` 还没有 `sort` 参数**：本轮不让改 `game/api.py`，所以
    `handlers/commands._binder_page()` 用 `inspect.signature` 探测 + 直连

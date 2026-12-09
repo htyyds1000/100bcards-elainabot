@@ -53,7 +53,8 @@ from aiohttp import web
 from core.plugin.web_pages import register_page, register_route, unregister_page, unregister_route
 
 from .. import runtime
-from ..game import api, auth, data as game_data, store, webstate
+from ..game import api, audit, auth, data as game_data, store, webstate
+from ..game import lease as draw_lease   # S1：抽卡随机数租约 + 服务端回放验算
 from ..render import service
 from . import texts
 
@@ -66,6 +67,8 @@ LOGIN_NEW_PATH = '/api/ext/bcards100/login/new'
 LOGIN_POLL_PATH = '/api/ext/bcards100/login/poll'
 WHOAMI_PATH = '/api/ext/bcards100/login/whoami'
 STATE_PATH = '/api/ext/bcards100/state'
+#: 抽卡随机数租约（S1）：开包前先领一个 seed，开完包带着 lease_id 回写存档
+DRAW_LEASE_PATH = '/api/ext/bcards100/draw/lease'
 #: 原版网页（用户自己放）与桥接脚本
 SITE_PATH = '/bcards/'
 BRIDGE_PATH = '/bcards/bridge.js'
@@ -73,8 +76,10 @@ BRIDGE_PATH = '/bcards/bridge.js'
 CONFIG_PATH = '/bcards/config.js'
 #: config.js 在页面里的外链标签（build_site.py 与运行时注入共用同一份写法）
 CONFIG_TAG = '<script src="config.js"></script>'
-#: 三个站点路径（/bcards/ 页面、桥接脚本、接口地址配置）
-SITE_PATHS = (SITE_PATH, BRIDGE_PATH, CONFIG_PATH)
+#: 金币商店 / 拍卖行页面（独立页：GitHub Pages 上与 config.js 同目录，同源部署在 /bcards/ 下）
+SHOP_PAGE_PATH = '/bcards/shop.html'
+#: 站点静态文件路径（/bcards/ 页面、桥接脚本、接口地址配置、商店页）
+SITE_PATHS = (SITE_PATH, BRIDGE_PATH, CONFIG_PATH, SHOP_PAGE_PATH)
 # 桥接脚本**内联**注入（原来是 <script src="/bcards/bridge.js">，容易被代理/浏览器
 # 缓存成旧版本，导致"改了没生效"）。内联后 HTML 的 ETag 会随脚本变化，天然无缓存问题。
 BRIDGE_SRC_MARK = '/bcards/bridge.js'
@@ -97,6 +102,29 @@ CORS_HEADERS = 'Content-Type, Authorization'
 #: 让浏览器把预检结果缓存 10 分钟，省掉每次写存档前的一次 OPTIONS
 CORS_MAX_AGE = '600'
 
+# ---- 网页端「金币商店」+「拍卖行」（独立页 assets/web/shop.html 用的 6 个接口）----
+WEB_SHOP_PATH = '/api/ext/bcards100/web/shop'
+WEB_SHOP_BUY_PATH = '/api/ext/bcards100/web/shop/buy'
+WEB_AUCTION_PATH = '/api/ext/bcards100/web/auction'
+WEB_AUCTION_CREATE_PATH = '/api/ext/bcards100/web/auction/create'
+WEB_AUCTION_BID_PATH = '/api/ext/bcards100/web/auction/bid'
+WEB_COLLECTION_PATH = '/api/ext/bcards100/web/collection'
+#: 这 6 条（GET 读 / POST 写）全部要 token 认证 + CORS 预检
+WEB_API_PATHS = (WEB_SHOP_PATH, WEB_SHOP_BUY_PATH, WEB_AUCTION_PATH,
+                 WEB_AUCTION_CREATE_PATH, WEB_AUCTION_BID_PATH, WEB_COLLECTION_PATH)
+#: 上架时长下拉框（小时）。后端不强制只认这几档（``game.auction`` 会夹到 1~168），
+#: 这里列出来是给前端下拉框与文档对齐用。
+AUCTION_HOURS = (1, 6, 12, 24, 72)
+#: 上架选卡时一页返回多少张收藏（前端「上一页 / 下一页」按这个步进；``?size=`` 可改）
+COLLECTION_PAGE_SIZE = 20
+COLLECTION_PAGE_MAX = 60
+#: 商店 / 拍卖写接口限频：每个 openid 在 ECONOMY_WINDOW 秒内最多 ECONOMY_LIMIT 次
+#: （与存档写入分开计数，避免"点了两下商店就写不了存档"）
+ECONOMY_LIMIT = 30
+ECONOMY_WINDOW = 60.0
+#: 没有经济模块时统一用的机器可读原因（前端据此显示「经济模块未加载」）
+NO_ECONOMY_REASON = 'no_economy'
+
 
 def register() -> None:
     """注册 Web 面板页面与 ``/bcards/`` 站点路由（导入期调用，必须早于任何请求）。"""
@@ -108,12 +136,14 @@ def register() -> None:
         html_file=runtime.resource_path('assets/panel.html'),
         icon='image',
     )
+    register_admin_page()
     _register_site_routes()
 
 
 def unregister() -> None:
     """注销页面与路由（``on_unload`` 调用）。"""
     unregister_page(PAGE_KEY)
+    unregister_admin()
     unregister_route('GET', PREVIEW_PATH)
     unregister_route('GET', STATUS_PATH)
     for method, path in (
@@ -122,10 +152,25 @@ def unregister() -> None:
         ('GET', WHOAMI_PATH),
         ('GET', STATE_PATH),
         ('POST', STATE_PATH),
+        ('POST', DRAW_LEASE_PATH),
         ('OPTIONS', LOGIN_NEW_PATH),
         ('OPTIONS', LOGIN_POLL_PATH),
         ('OPTIONS', WHOAMI_PATH),
         ('OPTIONS', STATE_PATH),
+        ('OPTIONS', DRAW_LEASE_PATH),
+        # 网页端金币商店 / 拍卖行
+        ('GET', WEB_SHOP_PATH),
+        ('POST', WEB_SHOP_BUY_PATH),
+        ('GET', WEB_AUCTION_PATH),
+        ('POST', WEB_AUCTION_CREATE_PATH),
+        ('POST', WEB_AUCTION_BID_PATH),
+        ('GET', WEB_COLLECTION_PATH),
+        ('OPTIONS', WEB_SHOP_PATH),
+        ('OPTIONS', WEB_SHOP_BUY_PATH),
+        ('OPTIONS', WEB_AUCTION_PATH),
+        ('OPTIONS', WEB_AUCTION_CREATE_PATH),
+        ('OPTIONS', WEB_AUCTION_BID_PATH),
+        ('OPTIONS', WEB_COLLECTION_PATH),
     ):
         unregister_route(method, path)
     # /bcards/ 与 /bcards/bridge.js 挂在 aiohttp 应用路由上（框架只收 /api/ext/**），
@@ -618,7 +663,11 @@ async def api_state_get(request: web.Request):
 @register_route('POST', STATE_PATH, auth=False)
 @_cors_wrap
 async def api_state_post(request: web.Request):
-    """``POST /state``：带 revision 写回存档；revision 对不上 → 409 + 最新存档。"""
+    """``POST /state``：带 revision 写回存档；revision 对不上 → 409 + 最新存档。
+
+    带 ``{lease_id, action:'draw'}`` 时（S1 抽卡）先做**服务端回放验算**
+    （见 :func:`_lease_write`）：回放结果与上传存档不一致 → 409 + 权威存档。
+    """
     openid, denied = await _current_user(request)
     if denied is not None:
         return denied
@@ -637,9 +686,32 @@ async def api_state_post(request: web.Request):
             return _error('save 不是合法的存档 JSON', 400)
     if not isinstance(save, dict):
         return _error('缺少 save 字段（应为存档对象）', 400)
+    revision = payload.get('revision', 0)
+    lease_id = payload.get('lease_id')
+    if isinstance(lease_id, str) and lease_id.strip():
+        # ---- S1：带租约（这次写回来自一次开包）→ 服务端回放验算 ----
+        try:
+            result = await asyncio.to_thread(
+                _lease_write, openid, save, lease_id.strip(), revision)
+        except ValueError as error:
+            return _error(str(error), 400)
+        except Exception:
+            runtime.log.exception('抽卡回放校验失败')
+            return _error('存档写回失败，请稍后再试', 500)
+        if result.get('status') == 200:
+            return web.json_response(result['body'])
+        return _conflict_response(openid, result)
+    # ---- 没有租约：降级校验（S1 只记 suspicious，strict=true 才拒绝）----
+    try:
+        blocked = await asyncio.to_thread(_degraded_write, openid, save, revision)
+    except Exception:
+        runtime.log.exception('降级校验失败（忽略，照旧写回）')
+        blocked = None
+    if blocked is not None:
+        return _conflict_response(openid, blocked)
     try:
         ok, _latest = await asyncio.to_thread(
-            webstate.put_state, openid, save, payload.get('revision', 0))
+            webstate.put_state, openid, save, revision)
     except ValueError as error:
         return _error(str(error), 400)
     except Exception:
@@ -669,6 +741,12 @@ async def api_state_post(request: web.Request):
 # ---------------------------------------------------------------------------
 
 
+@register_route('OPTIONS', WEB_COLLECTION_PATH, auth=False)
+@register_route('OPTIONS', WEB_AUCTION_BID_PATH, auth=False)
+@register_route('OPTIONS', WEB_AUCTION_CREATE_PATH, auth=False)
+@register_route('OPTIONS', WEB_AUCTION_PATH, auth=False)
+@register_route('OPTIONS', WEB_SHOP_BUY_PATH, auth=False)
+@register_route('OPTIONS', WEB_SHOP_PATH, auth=False)
 @register_route('OPTIONS', STATE_PATH, auth=False)
 @register_route('OPTIONS', WHOAMI_PATH, auth=False)
 @register_route('OPTIONS', LOGIN_POLL_PATH, auth=False)
@@ -694,6 +772,471 @@ async def api_preflight(request: web.Request):
 
 
 # ---------------------------------------------------------------------------
+# 网页端「金币商店」+「拍卖行」：6 个接口（独立页 assets/web/shop.html 专用）
+# ---------------------------------------------------------------------------
+# 约定（前端 shop.html 依赖这几条）：
+#   * 业务逻辑一律复用 :mod:`game.api`（``shop_catalog`` / ``shop_buy`` /
+#     ``auction_list`` / ``auction_mine`` / ``auction_create`` / ``auction_bid``）——
+#     这里只做「token → openid」「把结果压平成前端要的形状」「reason 换成中文文案」，
+#     **不重写任何一条买卖规则**；
+#   * 一律回 ``{'ok': bool, 'reason': str|None, 'error': 中文说明, ...}``，业务失败
+#     也是 **HTTP 200**（只有未登录 401、限频 429、插件关闭 503 例外），所以前端
+#     永远拿不到 500 裸栈，能照 ``reason`` / ``error`` 说清"为什么不行"；
+#   * 没有经济模块（``modules/economy``）时：读接口 ``available=False`` +
+#     ``reason='no_economy'`` + ``balance=None``，写接口 ``ok=False,
+#     reason='no_economy'``，前端显示「经济模块未加载」。
+
+
+def _reply(payload: dict, status: int = 200) -> web.Response:
+    """统一 JSON 响应（``ensure_ascii=False``：中文原样输出，curl 一眼能看懂）。"""
+    return web.json_response(
+        payload, status=status,
+        dumps=lambda data: json.dumps(data, ensure_ascii=False))
+
+
+def _fail(reason: str, message: str, status: int = 200, **extra) -> web.Response:
+    """统一的失败响应：``{'ok': False, 'reason': ..., 'error': 中文}``（默认 HTTP 200）。"""
+    payload = {'ok': False, 'reason': reason, 'error': message}
+    payload.update(extra)
+    return _reply(payload, status)
+
+
+def _int_of(value, default: int = 0) -> int:
+    """尽量转成整数（``None`` / 非法值 → ``default``）。"""
+    if isinstance(value, bool) or value is None:
+        return default
+    try:
+        return int(float(str(value).strip()))
+    except (TypeError, ValueError):
+        return default
+
+
+#: 商店 / 拍卖写接口的限频记录：{openid: [最近操作的时间戳]}
+_economy_slots: dict[str, list[float]] = {}
+
+
+def _take_economy_slot(openid: str) -> bool:
+    """限频：每个 openid 在 60 秒内最多 30 次商店/拍卖写操作（超了 → 429）。"""
+    now = time.monotonic()
+    hits = _economy_slots.setdefault(openid, [])
+    cutoff = now - ECONOMY_WINDOW
+    while hits and hits[0] < cutoff:
+        hits.pop(0)
+    if len(hits) >= ECONOMY_LIMIT:
+        return False
+    hits.append(now)
+    if len(_economy_slots) > 4096:      # 顺手收缩，别让字典长期长草
+        for key in [k for k, v in _economy_slots.items() if not v]:
+            _economy_slots.pop(key, None)
+    return True
+
+
+def _too_fast() -> web.Response:
+    """限频响应（429 + Retry-After），文案与存档写接口保持一致。"""
+    response = _fail('too-fast', f'操作太频繁了，请稍后再试（每分钟最多 {ECONOMY_LIMIT} 次）',
+                     429)
+    response.headers['Retry-After'] = str(int(ECONOMY_WINDOW))
+    return response
+
+
+async def _balance_of(openid: str):
+    """金币余额：没有经济模块（或查询失败）回 ``None``（前端显示「余额未知」）。"""
+    if not api.economy_ready():
+        return None
+    economy = api.module('economy')
+    if economy is None:
+        return None
+    try:
+        appid = economy.default_appid()
+    except Exception:
+        appid = ''
+    try:
+        return int(await economy.get_balance(appid, openid))
+    except Exception:
+        runtime.log.warning('网页端查询金币余额失败（按"余额未知"处理）')
+        return None
+
+
+def _person_serial(person: dict) -> str:
+    """卡牌编号（与卡面一致：``0017252811549-0329``）。"""
+    try:
+        return f"{int(person['id']):013d}-{int(person['age']):04d}"
+    except (KeyError, TypeError, ValueError):
+        return ''
+
+
+def _tier_label(tier) -> str:
+    """稀有度短标签（``tier`` 越界时退回 ``N``）。"""
+    try:
+        return str(game_data.RARITIES[int(tier)].get('short') or 'N')
+    except (IndexError, TypeError, ValueError):
+        return 'N'
+
+
+def _auction_locks(openid: str, save: dict) -> dict:
+    """``{卡键: auction_id}``：正在拍卖中的卡（复用 ``game.auction.locked_of``）。"""
+    auction = api.module('auction')
+    if auction is None:
+        return {}
+    try:
+        return {str(key): value for key, value in auction.locked_of(save, openid).items()}
+    except Exception:
+        runtime.log.warning('读取拍卖锁定状态失败（选卡按"未锁定"处理）')
+        return {}
+
+
+def _web_auction_row(row: dict, openid: str, with_status: bool = False) -> dict:
+    """把拍卖记录压成前端要的形状（别人的 uid 一律掩码，不外泄完整 openid）。"""
+    bidder = str(row.get('top_bidder') or '')
+    item = {
+        'id': int(row.get('id') or 0),
+        'name': row.get('name') or '未知卡牌',
+        'serial': row.get('serial') or '',
+        'tier': int(row.get('tier') or 0),
+        'tier_label': _tier_label(row.get('tier')),
+        'start_price': int(row.get('start_price') or 0),
+        'top_bid': int(row.get('top_bid') or 0),
+        'next_bid': int(row.get('next_bid') or 0),
+        'bids': int(row.get('bid_count') or 0),
+        'top_bidder': auth.mask_openid(bidder) if bidder else '',
+        'ends_at': int(row.get('ends_at') or 0),
+        'remaining': int(row.get('remaining') or 0),
+        'mine': str(row.get('uid') or '') == openid,
+        'seller': str(row.get('seller') or ''),
+    }
+    if with_status:                     # 「我的拍卖」要带结算结果
+        status = str(row.get('status') or '')
+        item['status'] = status
+        item['status_text'] = texts.AUCTION_STATUS.get(status, '未知')
+    return item
+
+
+@register_route('GET', WEB_SHOP_PATH, auth=False)
+@_cors_wrap
+async def api_web_shop(request: web.Request):
+    """``GET /web/shop``：卡包清单 + 金币余额（``available=False`` = 现在买不了）。"""
+    openid, denied = await _current_user(request)
+    if denied is not None:
+        return denied
+    try:
+        catalog = await api.shop_catalog(openid, 0, 200)
+    except Exception:
+        runtime.log.exception('网页端读取商店清单失败')
+        return _fail('error', texts.ERROR_GENERIC)
+    items = []
+    for item in catalog.get('items') or []:
+        items.append({
+            'key': item.get('key'),
+            'name': item.get('name') or item.get('key'),
+            'shelf': item.get('shelf') or 'normal',
+            'price': int(item.get('price') or 0),
+            'owned': int(item.get('owned') or 0),
+            'cards': int(item.get('cards') or 1),
+            'free_daily': bool(item.get('free_daily')),
+            'tier': int(item.get('tier') or 0),
+        })
+    available = bool(catalog.get('available')) and api.economy_ready()
+    payload = {
+        'ok': bool(catalog.get('ok', True)),
+        'reason': None if available else NO_ECONOMY_REASON,
+        'error': None,
+        'available': available,
+        'balance': await _balance_of(openid) if available else None,
+        'items': items,
+        'hours': list(AUCTION_HOURS),
+    }
+    if not payload['ok']:               # shop 模块还没接上（reason='pending'）
+        payload['reason'] = catalog.get('reason')
+        payload['error'] = texts.PENDING
+    return _reply(payload)
+
+
+@register_route('POST', WEB_SHOP_BUY_PATH, auth=False)
+@_cors_wrap
+async def api_web_shop_buy(request: web.Request):
+    """``POST /web/shop/buy``：``{pack, count}`` → 买卡包（扣金币、卡包进存档）。"""
+    openid, denied = await _current_user(request)
+    if denied is not None:
+        return denied
+    if not _take_economy_slot(openid):
+        return _too_fast()
+    payload = await _read_json(request)
+    if payload is None:
+        return _fail('invalid', '请求体不是合法 JSON')
+    pack = str(payload.get('pack') or '').strip()
+    if not pack:
+        return _fail('invalid', '请选择要买的卡包')
+    shop = api.module('shop')
+    limit = int(getattr(shop, 'MAX_BUY', 99) or 99)
+    quantity = payload.get('count', 1)
+    if isinstance(quantity, str) and quantity.strip().isdigit():
+        quantity = int(quantity.strip())
+    if isinstance(quantity, bool) or not isinstance(quantity, int):
+        return _fail('invalid', texts.SHOP_BAD_COUNT.format(limit=limit))
+    if not 1 <= quantity <= limit:
+        return _fail('invalid', texts.SHOP_BAD_COUNT.format(limit=limit))
+    try:
+        result = await api.shop_buy(openid, pack, quantity)
+    except Exception:
+        runtime.log.exception('网页端购买卡包失败')
+        return _fail('error', texts.ERROR_GENERIC)
+    reason = result.get('reason')
+    kind = str(result.get('kind') or pack)
+    name = (game_data.PACK_KINDS.get(kind) or {}).get('name') or kind
+    cost = int(result.get('cost') or 0)
+    price = int(result.get('price') or 0)
+    balance = result.get('balance')
+    common = {'pack': result.get('pack'), 'kind': kind, 'name': name,
+              'count': int(result.get('count') or 0), 'cost': cost, 'price': price,
+              'balance': balance}
+    if result.get('ok'):
+        payload = {'ok': True, 'reason': None, 'error': None}
+        payload.update(common)
+        payload['message'] = texts.SHOP_BOUGHT.format(
+            name=name, count=payload['count'], cost=cost, balance=balance or 0)
+        return _reply(payload)
+    if reason == NO_ECONOMY_REASON:
+        message = texts.NO_ECONOMY
+    elif reason == 'insufficient':
+        message = texts.SHOP_NOT_ENOUGH.format(cost=cost, price=price,
+                                               count=quantity, balance=balance or 0)
+    elif reason == 'not-for-sale':
+        message = texts.SHOP_NOT_FOR_SALE.format(pack=pack)
+    elif reason in ('unknown-pack', 'invalid'):
+        message = texts.SHOP_UNKNOWN_PACK.format(pack=pack)
+    elif reason == 'pending':
+        message = texts.PENDING
+    else:
+        message = texts.ERROR_GENERIC
+    return _fail(reason or 'error', message, **common)
+
+
+@register_route('GET', WEB_AUCTION_PATH, auth=False)
+@_cors_wrap
+async def api_web_auction(request: web.Request):
+    """``GET /web/auction``：``{open, mine, balance}``（进行中 + 我的拍卖）。"""
+    openid, denied = await _current_user(request)
+    if denied is not None:
+        return denied
+    try:
+        opened = await asyncio.to_thread(api.auction_list, None, 50)
+        mine = await asyncio.to_thread(api.auction_mine, openid, None, 30)
+    except Exception:
+        runtime.log.exception('网页端读取拍卖行失败')
+        return _fail('error', texts.ERROR_GENERIC)
+    available = bool(opened.get('available')) and api.economy_ready()
+    payload = {
+        'ok': bool(opened.get('ok', True) and mine.get('ok', True)),
+        'reason': None if available else NO_ECONOMY_REASON,
+        'error': None,
+        'available': available,
+        'balance': await _balance_of(openid) if available else None,
+        'open': [_web_auction_row(row, openid) for row in opened.get('items') or []],
+        'mine': [_web_auction_row(row, openid, with_status=True)
+                 for row in mine.get('items') or []],
+        'min_step': int(opened.get('min_step') or 1),
+        'fee_rate': float(opened.get('fee_rate') or 0.0),
+        'hours': list(AUCTION_HOURS),
+    }
+    if not payload['ok']:
+        payload['reason'] = opened.get('reason') or mine.get('reason') or 'error'
+        payload['error'] = texts.PENDING if payload['reason'] == 'pending' else texts.ERROR_GENERIC
+    return _reply(payload)
+
+
+@register_route('POST', WEB_AUCTION_CREATE_PATH, auth=False)
+@_cors_wrap
+async def api_web_auction_create(request: web.Request):
+    """``POST /web/auction/create``：``{uid, start_price, hours}`` → 上架自己的卡。"""
+    openid, denied = await _current_user(request)
+    if denied is not None:
+        return denied
+    if not _take_economy_slot(openid):
+        return _too_fast()
+    payload = await _read_json(request)
+    if payload is None:
+        return _fail('invalid', '请求体不是合法 JSON')
+    card = str(payload.get('uid') or payload.get('card') or '').strip()
+    if not card:
+        return _fail('invalid', texts.AUCTION_CREATE_BAD_CARD)
+    start_price = payload.get('start_price')
+    if isinstance(start_price, str) and start_price.strip().isdigit():
+        start_price = int(start_price.strip())
+    if isinstance(start_price, bool) or not isinstance(start_price, int):
+        return _fail('price', texts.AUCTION_CREATE_BAD_PRICE)
+    if start_price < 1:
+        return _fail('price', texts.AUCTION_CREATE_BAD_PRICE)
+    hours = payload.get('hours')
+    if hours is None:
+        hours_value = None
+    else:
+        try:
+            hours_value = float(hours)
+        except (TypeError, ValueError):
+            return _fail('invalid', '拍卖时长要是数字（小时，1~168）')
+        if not 1 <= hours_value <= 168:
+            return _fail('invalid', '拍卖时长要在 1~168 小时之间')
+    try:
+        result = await api.auction_create(openid, auth.mask_openid(openid), card,
+                                          start_price, hours_value)
+    except Exception:
+        runtime.log.exception('网页端上架拍卖失败')
+        return _fail('error', texts.ERROR_GENERIC)
+    reason = result.get('reason')
+    common = {'id': result.get('id'), 'card': result.get('card') or card,
+              'name': result.get('name'), 'start_price': int(result.get('start_price') or 0),
+              'ends_at': int(result.get('ends_at') or 0),
+              'hours': result.get('hours') or 0}
+    if result.get('ok'):
+        reply = {'ok': True, 'reason': None, 'error': None}
+        reply.update(common)
+        reply['message'] = (f"已上架：{reply['name'] or '卡牌'} #{reply['id']}，"
+                            f"起拍 {reply['start_price']} 金币，"
+                            f"{int(float(reply['hours'] or 0))} 小时后结束")
+        return _reply(reply)
+    if reason == NO_ECONOMY_REASON:
+        message = texts.NO_ECONOMY
+    elif reason == 'not-owned':
+        message = texts.AUCTION_CREATE_NOT_OWNED.format(card=common['card'])
+    elif reason == 'locked':
+        message = texts.AUCTION_CREATE_LOCKED.format(id=common['id'] or common['card'])
+    elif reason == 'price':
+        message = texts.AUCTION_CREATE_BAD_PRICE
+    elif reason == 'invalid':
+        message = texts.AUCTION_CREATE_BAD_CARD
+    elif reason == 'pending':
+        message = texts.PENDING
+    else:
+        message = texts.ERROR_GENERIC
+    return _fail(reason or 'error', message, **common)
+
+
+@register_route('POST', WEB_AUCTION_BID_PATH, auth=False)
+@_cors_wrap
+async def api_web_auction_bid(request: web.Request):
+    """``POST /web/auction/bid``：``{id, amount}`` → 出价（金币当场冻结）。"""
+    openid, denied = await _current_user(request)
+    if denied is not None:
+        return denied
+    if not _take_economy_slot(openid):
+        return _too_fast()
+    payload = await _read_json(request)
+    if payload is None:
+        return _fail('invalid', '请求体不是合法 JSON')
+    auction_id = _int_of(payload.get('id'), 0)
+    if auction_id <= 0:
+        return _fail('not-found', texts.AUCTION_BID_NOT_FOUND)
+    amount = payload.get('amount')
+    if isinstance(amount, str) and amount.strip().isdigit():
+        amount = int(amount.strip())
+    if isinstance(amount, bool) or not isinstance(amount, int):
+        return _fail('invalid', '出价要是整数金币')
+    try:
+        result = await api.auction_bid(openid, auction_id, amount)
+    except Exception:
+        runtime.log.exception('网页端拍卖出价失败')
+        return _fail('error', texts.ERROR_GENERIC)
+    reason = result.get('reason')
+    common = {'id': result.get('id') or auction_id,
+              'amount': int(result.get('amount') or 0),
+              'balance': result.get('balance'),
+              'min_bid': int(result.get('min_bid') or 0),
+              'name': result.get('name')}
+    if result.get('ok'):
+        reply = {'ok': True, 'reason': None, 'error': None}
+        reply.update(common)
+        reply['previous_bidder'] = auth.mask_openid(result.get('previous_bidder') or '')
+        reply['message'] = texts.AUCTION_BID_OK.format(
+            name=reply['name'] or '卡牌', id=reply['id'], amount=reply['amount'],
+            balance=reply['balance'] or 0)
+        return _reply(reply)
+    if reason == 'low':
+        message = texts.AUCTION_BID_LOW.format(id=common['id'], min_bid=common['min_bid'])
+    elif reason == 'self':
+        message = texts.AUCTION_BID_SELF
+    elif reason == 'insufficient':
+        message = texts.AUCTION_BID_NOT_ENOUGH.format(
+            need=int(result.get('need') or amount), balance=result.get('balance') or 0)
+    elif reason == 'closed':
+        message = texts.AUCTION_BID_CLOSED.format(status=texts.AUCTION_STATUS.get(
+            str(result.get('status') or ''), '已结束'))
+    elif reason == 'expired':
+        message = texts.AUCTION_BID_EXPIRED
+    elif reason == NO_ECONOMY_REASON:
+        message = texts.NO_ECONOMY
+    elif reason in ('not-found', 'invalid'):
+        message = texts.AUCTION_BID_NOT_FOUND
+    elif reason == 'pending':
+        message = texts.PENDING
+    else:
+        message = texts.ERROR_GENERIC
+    return _fail(reason or 'error', message, **common)
+
+
+@register_route('GET', WEB_COLLECTION_PATH, auth=False)
+@_cors_wrap
+async def api_web_collection(request: web.Request):
+    """``GET /web/collection``：我的收藏（上架选卡用，``?q=`` 搜索 + 分页）。"""
+    openid, denied = await _current_user(request)
+    if denied is not None:
+        return denied
+    keyword = str(request.query.get('q') or '').strip()
+    page = max(0, _int_of(request.query.get('page'), 0))
+    size = _int_of(request.query.get('size'), COLLECTION_PAGE_SIZE)
+    size = max(1, min(COLLECTION_PAGE_MAX, size))
+    try:
+        payload = await asyncio.to_thread(_collection_page, openid, keyword, page, size)
+    except Exception:
+        runtime.log.exception('网页端读取收藏失败')
+        return _fail('error', texts.ERROR_GENERIC)
+    return _reply(payload)
+
+
+def _collection_page(openid: str, keyword: str, page: int, size: int) -> dict:
+    """收藏分页：``uid/name/tier/score/index``（``locked=True`` = 这张卡正在拍卖中）。
+
+    "有哪些卡"由 ``api.binder`` 给出（它已经处理了收藏模块 / 存档直读两条路径），
+    这里只做"按关键字过滤 + 分页 + 标记拍卖锁"，不重复实现图鉴逻辑。
+    ``index`` 是收藏序号（从 1 开始，= 收藏顺序），前端拿它给选卡列表编号。
+
+    搜索命中：卡名 / 编号（``0017252811549-0329``）/ 存档键（``17252811549:329``）/
+    人物编号（``17252811549``），全部按子串、不区分大小写匹配。
+    """
+    save = store.get_save(openid)
+    locks = _auction_locks(openid, save)
+    keys = save.get('keys') if isinstance(save, dict) else None
+    total_keys = len(keys) if isinstance(keys, list) else 0
+    raw = api.binder(openid, None, 0, max(1, total_keys))
+    needle = keyword.lower()
+    items: list[dict] = []
+    for entry in raw.get('entries') or []:
+        person = entry.get('person') or {}
+        key = api.person_key_of(person)
+        if not key:
+            continue
+        name = str(person.get('name') or '未知卡牌')
+        serial = _person_serial(person)
+        if needle and (needle not in name.lower() and needle not in serial.lower()
+                       and needle not in key):
+            continue
+        item = {'uid': key, 'name': name, 'tier': int(person.get('tier') or 0),
+                'tier_label': _tier_label(person.get('tier')),
+                'score': int(person.get('score') or 0), 'serial': serial,
+                'index': _int_of(entry.get('collectIndex'), 0) or None,
+                'locked': key in locks, 'auction_id': None}
+        if item['locked']:
+            item['auction_id'] = _int_of(locks.get(key), 0) or None
+        items.append(item)
+    total = len(items)
+    pages = max(1, (total + size - 1) // size)
+    page = max(0, min(pages - 1, page))
+    window = items[page * size:(page + 1) * size]
+    return {'ok': True, 'reason': None, 'error': None, 'items': window, 'total': total,
+            'page': page, 'pages': pages, 'size': size, 'q': keyword,
+            'locked': sum(1 for item in items if item['locked'])}
+
+
+# ---------------------------------------------------------------------------
 # 网页本体：/bcards/ 返回原版 index.html（注入 bridge.js）+ /bcards/bridge.js
 # ---------------------------------------------------------------------------
 
@@ -711,6 +1254,11 @@ def bridge_js_path() -> str:
 def config_js_path() -> str:
     """接口地址配置的位置（同源部署留空，托管到 Pages 时填插件 https 域名）。"""
     return runtime.resource_path('assets/web/config.js')
+
+
+def shop_page_path() -> str:
+    """金币商店 / 拍卖行独立页的位置（与 config.js 同目录，相对引用它）。"""
+    return runtime.resource_path('assets/web/shop.html')
 
 
 #: 网页左上角头像用的默认 QQ 官号 AppID（= 本机器人）
@@ -938,11 +1486,32 @@ async def _site_config(request: web.Request):
         headers={'Cache-Control': 'no-cache'})
 
 
+async def _site_shop(request: web.Request):
+    """``GET /bcards/shop.html``：金币商店 / 拍卖行独立页（同源部署用）。
+
+    GitHub Pages 上这个文件由 ``publish_pages.sh`` 直接放到站点根目录，与
+    ``config.js`` 同级；这里再提供一份，让"页面由插件自己发"的同源部署也能打开它
+    （页面里的接口前缀读相对路径 ``config.js``，两条部署路径共用同一份 HTML）。
+    """
+    try:
+        html = await asyncio.to_thread(_read_text, shop_page_path())
+    except OSError as error:
+        runtime.log.warning(f'读取 shop.html 失败: {error}')
+        return web.Response(
+            status=404, content_type='text/html', charset='utf-8',
+            text='<h1>商店页面缺失</h1>'
+                 '<p>请检查 plugins/bcards100/assets/web/shop.html</p>')
+    return web.Response(
+        body=html.encode('utf-8'), content_type='text/html', charset='utf-8',
+        headers={'Cache-Control': 'no-cache'})
+
+
 def site_routes() -> list:
     """``/bcards/**`` 站点路由表 ``[(method, path, handler)]``（web_demo / 测试直接挂载）。"""
     return [('GET', SITE_PATH, _site_html),
             ('GET', BRIDGE_PATH, _site_bridge),
-            ('GET', CONFIG_PATH, _site_config)]
+            ('GET', CONFIG_PATH, _site_config),
+            ('GET', SHOP_PAGE_PATH, _site_shop)]
 
 
 def _live_app():
@@ -999,7 +1568,8 @@ def register_site_routes(app=None) -> bool:
         return True  # 已经挂过（热重载 / 重复调用），不重复添加
     handlers = {SITE_PATH: _dispatch_current('_site_html'),
                 BRIDGE_PATH: _dispatch_current('_site_bridge'),
-                CONFIG_PATH: _dispatch_current('_site_config')}
+                CONFIG_PATH: _dispatch_current('_site_config'),
+                SHOP_PAGE_PATH: _dispatch_current('_site_shop')}
     try:
         for path in missing:
             target.router.add_get(path, handlers[path])
@@ -1040,4 +1610,636 @@ def api_routes() -> list:
         ('OPTIONS', LOGIN_POLL_PATH, api_preflight),
         ('OPTIONS', WHOAMI_PATH, api_preflight),
         ('OPTIONS', STATE_PATH, api_preflight),
+        # 网页端金币商店 / 拍卖行（assets/web/shop.html 专用，全部要 token）
+        ('GET', WEB_SHOP_PATH, api_web_shop),
+        ('POST', WEB_SHOP_BUY_PATH, api_web_shop_buy),
+        ('GET', WEB_AUCTION_PATH, api_web_auction),
+        ('POST', WEB_AUCTION_CREATE_PATH, api_web_auction_create),
+        ('POST', WEB_AUCTION_BID_PATH, api_web_auction_bid),
+        ('GET', WEB_COLLECTION_PATH, api_web_collection),
+        ('OPTIONS', WEB_SHOP_PATH, api_preflight),
+        ('OPTIONS', WEB_SHOP_BUY_PATH, api_preflight),
+        ('OPTIONS', WEB_AUCTION_PATH, api_preflight),
+        ('OPTIONS', WEB_AUCTION_CREATE_PATH, api_preflight),
+        ('OPTIONS', WEB_AUCTION_BID_PATH, api_preflight),
+        ('OPTIONS', WEB_COLLECTION_PATH, api_preflight),
+    ] + admin_routes()
+
+
+# ---------------------------------------------------------------------------
+# 管理后台（网页面板里的「1000亿分之一 · 管理」页）
+# ---------------------------------------------------------------------------
+# 三道闸门，缺一不可：
+#   1. 面板登录态（``register_route(..., auth=True)`` 由框架保证，未登录 401）；
+#   2. ``admin.openids`` 白名单：当前 token 对应的 openid 必须命中，否则
+#      **403 + ``{'ok': False, 'reason': 'forbidden'}``**（``runtime.DEFAULT_CONFIG``
+#      里默认只放开发者那一个 openid，留空列表 = 谁都不能用）；
+#   3. 插件总开关（``enabled: false`` → 503，由 :func:`_cors_wrap` 统一处理）。
+# 这里**没有**第二套密码：身份完全来自面板登录态 + 配置里的 openid 名单。
+#
+# 数据来源：
+#   * 操作日志 / 分享登记 → :mod:`game.audit`（插件库里的 ``logs`` / ``share_log``）；
+#   * 玩家与卡牌 → ``saves`` 表 + :mod:`game.collection`（只读，不改存档格式）；
+#   * 拍卖 → ``auctions`` 表（只读）+ 撤销时改一个 ``status`` 字段，规则一个字不动；
+#   * 金币 → 框架 ``modules/economy``（没有经济模块时退款类撤销整体拒绝）。
+#
+# 写接口一律回 ``{'ok': bool, 'reason': str|None, 'detail': ...}``：
+# 业务失败给 4xx（不存在的 id 404、状态冲突 409、缺参数 400），**永不抛 500 裸栈**。
+
+ADMIN_PAGE_KEY = 'bcards100-admin'
+ADMIN_PAGE_LABEL = '1000亿分之一 · 管理'
+#: 管理接口统一前缀（页面里的 fetch 按这个拼）
+ADMIN_PREFIX = '/api/ext/bcards100/admin'
+ADMIN_WHOAMI_PATH = f'{ADMIN_PREFIX}/whoami'
+ADMIN_PLAYERS_PATH = f'{ADMIN_PREFIX}/players'
+ADMIN_PLAYER_PATH = f'{ADMIN_PREFIX}/player'
+ADMIN_LOGS_PATH = f'{ADMIN_PREFIX}/logs'
+ADMIN_KINDS_PATH = f'{ADMIN_PREFIX}/kinds'
+ADMIN_SHARES_PATH = f'{ADMIN_PREFIX}/shares'
+ADMIN_AUCTIONS_PATH = f'{ADMIN_PREFIX}/auctions'
+ADMIN_REVOKE_SHARE_PATH = f'{ADMIN_PREFIX}/revoke/share'
+ADMIN_REVOKE_AUCTION_PATH = f'{ADMIN_PREFIX}/revoke/auction'
+
+#: 默认的开发者 openid（配置 ``admin.openids`` 缺失时的兜底，与 runtime.DEFAULT_CONFIG 一致）
+DEFAULT_ADMIN_OPENIDS = ('471BF80F2980B9BFD1B9A5E712ECA413',)
+#: 日志里记录的操作者标识（面板登录本身没有 QQ 身份，统一记这个）
+ADMIN_ACTOR = 'web-panel'
+#: 后台默认分页大小（玩家 / 日志 / 分享 / 拍卖）
+ADMIN_PAGE_SIZE = 20
+#: 日志默认分页大小（日志量大一些看着方便）
+ADMIN_LOG_PAGE_SIZE = 30
+#: 后台单页上限（防止一页拉爆）
+ADMIN_PAGE_MAX = 100
+#: 「玩家卡牌」一页多少张（与网页端收藏接口保持一致）
+ADMIN_CARD_PAGE_SIZE = 24
+#: 搜索时最多比对多少张卡（只有关键字非空时才需要逐张看名字）
+ADMIN_SEARCH_LIMIT = 2000
+#: 分享状态 / 拍卖状态的中文文案（接口直接下发，前端不用再判断）
+SHARE_STATUS_TEXT = {'open': '待领取', 'claimed': '已领取', 'revoked': '已撤销'}
+AUCTION_STATUS_TEXT = {'open': '进行中', 'sold': '已成交', 'unsold': '流拍',
+                       'error': '结算异常', 'revoked': '已撤回'}
+#: 撤销类写操作的 reason → HTTP 状态码（成功 200；业务失败给 4xx，绝不 500 裸栈）
+REVOKE_STATUS_CODE = {'not_found': 404, 'already_revoked': 409, 'already_settled': 409,
+                      'no_economy': 409, 'refund_failed': 409, 'expired': 409,
+                      'invalid': 400, 'error': 500, 'card_failed': 500}
+
+
+def admin_openids() -> set:
+    """``admin.openids`` 白名单。
+
+    读配置失败时退回 :data:`DEFAULT_ADMIN_OPENIDS`（别因为配置抖动把开发者锁在门外）；
+    配置里明确写空列表就是"谁都不能用" —— 这一点不兜底。
+    """
+    try:
+        raw = runtime.config_get('admin.openids', list(DEFAULT_ADMIN_OPENIDS))
+    except Exception:
+        runtime.log.warning('读取 admin.openids 失败，按内置开发者名单处理')
+        return set(DEFAULT_ADMIN_OPENIDS)
+    if isinstance(raw, str):
+        raw = raw.replace(',', ' ').replace(';', ' ').split()
+    if not isinstance(raw, (list, tuple, set)):
+        return set(DEFAULT_ADMIN_OPENIDS)
+    return {str(item).strip() for item in raw if str(item or '').strip()}
+
+
+def _forbidden(message: str = '无权访问：仅开发者可用', status: int = 403,
+               reason: str = 'forbidden') -> web.Response:
+    """管理后台的拒绝响应（403 一律带 ``reason='forbidden'``，页面据此整页提示）。"""
+    return _reply({'ok': False, 'reason': reason, 'error': message, 'detail': None}, status)
+
+
+async def _admin_guard(request: web.Request):
+    """管理后台闸门：解出 openid + 校验白名单，返回 ``(openid, 拒绝响应)``。"""
+    openid, denied = await _current_user(request)
+    if denied is not None:
+        return None, denied
+    if openid not in admin_openids():
+        masked = auth.mask_openid(openid)
+        runtime.log.warning(f'管理后台拒绝访问：{masked} 不在 admin.openids 白名单里')
+        audit.log('admin_denied', actor=masked,
+                  detail='不在 admin.openids 白名单，拒绝访问管理后台')
+        return None, _forbidden()
+    return openid, None
+
+
+def _admin_page_params(request: web.Request, default_size: int = ADMIN_PAGE_SIZE):
+    """``?page=&size=`` → ``(page, size)``（越界一律夹到合法区间）。"""
+    page = max(0, _int_of(request.query.get('page'), 0))
+    size = max(1, min(ADMIN_PAGE_MAX, _int_of(request.query.get('size'), default_size)))
+    return page, size
+
+
+def _tier_key(tier) -> str:
+    """稀有度代号（``N`` / ``R`` / ``SR`` / ``SSR`` / ``UR``）。"""
+    try:
+        return str(game_data.RARITIES[int(tier)].get('key') or 'N')
+    except (IndexError, TypeError, ValueError):
+        return 'N'
+
+
+def _card_brief_of(card) -> dict:
+    """卡键 → 展示用的名字/编号/稀有度（查不到就给占位，不影响列表）。"""
+    text = str(card or '')
+    person = None
+    try:
+        collection = api.module('collection')
+        if collection is not None and ':' in text:
+            person = collection.person_of(text)
+    except Exception:
+        person = None
+    if not person:
+        return {'name': '未知卡牌', 'serial': text, 'rarity': '', 'tier': 0,
+                'tier_label': 'N', 'score': 0}
+    tier = int(person.get('tier') or 0)
+    return {'name': person.get('name') or '未知卡牌',
+            'serial': _person_serial(person) or text,
+            'rarity': _tier_key(tier), 'tier': tier,
+            'tier_label': _tier_label(tier),
+            'score': int(person.get('score') or 0)}
+
+
+async def _fill_coins(items: list) -> None:
+    """给玩家列表补金币余额（经济模块不可用 / 查不到时留 ``None``）。"""
+    if not items:
+        return
+    if not api.economy_ready():
+        for item in items:
+            item['coins'] = None
+        return
+
+    async def one(item: dict) -> None:
+        item['coins'] = await _balance_of(item.get('user_id'))
+
+    await asyncio.gather(*(one(item) for item in items))
+
+
+def _admin_cards(user_id: str, save: dict, keyword: str = '', page: int = 0,
+                 size: int = ADMIN_CARD_PAGE_SIZE) -> dict:
+    """某个玩家的卡牌列表（支持按名字 / 编号模糊搜索 + 分页）。
+
+    每张卡给：名字、稀有度、分数、收藏序号、是否在拍卖、是否收藏。
+    没有关键字时只对"当前页"的卡求 person（大收藏也不会卡）；
+    有关键字时必须逐张比对名字/编号（卡数据有缓存，上限 :data:`ADMIN_SEARCH_LIMIT`）。
+    """
+    collection = api.module('collection')
+    empty = {'items': [], 'total': 0, 'page': 0, 'pages': 1, 'size': size,
+             'q': keyword, 'degraded': True}
+    if collection is None:
+        return empty
+    keys = collection.save_keys(save)
+    indexes = collection.collect_indexes(save)
+    favorites = set(collection.favorite_keys_of(save))
+    locks = _auction_locks(user_id, save)
+    needle = str(keyword or '').strip().lower()
+    size = max(1, min(ADMIN_PAGE_MAX, int(size or ADMIN_CARD_PAGE_SIZE)))
+    matched: list[dict] = []
+    for key in (keys[:ADMIN_SEARCH_LIMIT] if needle else keys):
+        person = collection.person_of(key, save) or {}
+        name = str(person.get('name') or '未知卡牌')
+        serial = _person_serial(person) or key
+        if needle and (needle not in name.lower() and needle not in serial.lower()
+                       and needle not in key):
+            continue
+        tier = int(person.get('tier') or 0)
+        matched.append({
+            'key': key, 'uid': key, 'name': name, 'serial': serial,
+            'tier': tier, 'rarity': _tier_key(tier), 'tier_label': _tier_label(tier),
+            'score': int(person.get('score') or 0),
+            'collect_index': indexes.get(key),
+            'favorite': key in favorites,
+            'auctioning': key in locks,
+            'auction_id': _int_of(locks.get(key), 0) or None,
+        })
+    total = len(matched)
+    pages = max(1, (total + size - 1) // size)
+    page = max(0, min(pages - 1, int(page or 0)))
+    return {'items': matched[page * size:(page + 1) * size], 'total': total,
+            'page': page, 'pages': pages, 'size': size, 'q': keyword,
+            'degraded': False}
+
+
+def _drop_auction_mirror(save: dict, uid: str, auction_id) -> bool:
+    """清掉存档里的 ``auctionLocked[uid]`` 镜像（口径与 ``game.auction`` 一致）。"""
+    if auction_id is None or not isinstance(save, dict):
+        return False
+    table = save.get('auctionLocked')
+    if not isinstance(table, dict):
+        return False
+    try:
+        same = int(table.get(uid) or 0) == int(auction_id)
+    except (TypeError, ValueError):
+        same = False
+    if not same:
+        return False
+    table.pop(uid, None)
+    return True
+
+
+def _give_card_to(user_id: str, card: str, auction_id=None) -> bool:
+    """把一张卡放回某人的收藏（``keys`` 去重；给了 auction_id 就顺手清拍卖锁）。"""
+    uid = str(user_id or '').strip() or 'unknown'
+    key = str(card or '').strip()
+    if not key:
+        return False
+    with store.with_lock(uid):
+        save = store.get_save(uid)
+        keys = save.get('keys')
+        if not isinstance(keys, list):
+            keys = save['keys'] = []
+        added = False
+        if key not in keys:
+            keys.append(key)
+            added = True
+        dropped = _drop_auction_mirror(save, uid, auction_id)
+        if added or dropped:
+            store.put_save(uid, save)
+    return added
+
+
+def _take_card_from(user_id: str, card: str) -> bool:
+    """从某人收藏里摘掉一张卡（撤销"已领取"的分享时用）。"""
+    collection = api.module('collection')
+    uid = str(user_id or '').strip() or 'unknown'
+    key = str(card or '').strip()
+    if collection is None or not key or not hasattr(collection, 'remove_card'):
+        return False
+    with store.with_lock(uid):
+        save = store.get_save(uid)
+        undo = collection.remove_card(save, key)
+        if undo is None:
+            return False
+        store.put_save(uid, save)
+    return True
+
+
+def _revoke_share(code: str) -> dict:
+    """取消分享（幂等）：把卡退回原分享者，已领取的还要从领取者收藏里摘掉。
+
+    幂等靠 ``share_log.status`` 的**条件更新**（``UPDATE ... WHERE status<>'revoked'``）：
+    只有抢到这次翻转的调用才会搬卡；重复撤销直接回 ``already_revoked``，
+    所以同一个码点两次也不会凭空多出一张卡。
+    """
+    text = str(code or '').strip()
+    record = audit.get_share(text)
+    if record is None:
+        return {'ok': False, 'reason': 'not_found', 'detail': None,
+                'error': '没有这个礼物码的分享记录（可能是别的机器人发的码）'}
+    if record['status'] == audit.SHARE_REVOKED:
+        return {'ok': False, 'reason': 'already_revoked', 'detail': record,
+                'error': '这个礼物码已经撤销过了'}
+    card, sharer, claimer = record['card'], record['sharer'], record['claimer']
+    if not card or not sharer:
+        return {'ok': False, 'reason': 'invalid', 'detail': record,
+                'error': '分享记录不完整（缺卡牌或发起人），无法撤销'}
+    previous = record['status']
+    if not audit.revoke_share(text):        # 条件更新：抢到的那一次才继续
+        return {'ok': False, 'reason': 'already_revoked', 'detail': audit.get_share(text),
+                'error': '这个礼物码已经撤销过了'}
+    removed = False
+    try:
+        if previous == audit.SHARE_CLAIMED and claimer and claimer != sharer:
+            removed = _take_card_from(claimer, card)
+        added = _give_card_to(sharer, card)
+    except Exception as error:
+        runtime.log.exception('撤销分享失败，回滚状态')
+        audit.restore_share_status(text, previous)
+        return {'ok': False, 'reason': 'error', 'detail': str(error),
+                'error': '撤销分享失败，已回滚（卡和记录都没变，请稍后再试）'}
+    audit.log('revoke_share', actor=ADMIN_ACTOR, target=text,
+              detail=(f'取消分享 {card}：退回 {audit.mask_uid(sharer)}'
+                      + (f'（从 {audit.mask_uid(claimer)} 收回）' if removed else '（未被领取）')),
+              **{'code': text, 'from': sharer, 'to': claimer or '', 'uid': card,
+                 'removed': removed, 'added': added})
+    return {'ok': True, 'reason': None, 'error': None,
+            'detail': {'code': text, 'card': card, 'from': sharer, 'to': claimer or '',
+                       'removed_from_claimer': removed, 'returned_to_sharer': added},
+            'card': card, 'from': sharer, 'to': claimer or '',
+            'removed_from_claimer': removed, 'returned_to_sharer': added}
+
+
+async def _revoke_auction(auction_id) -> dict:
+    """撤回拍卖（幂等）：退买家金币 + 卡退回卖家。
+
+    顺序（任何一步失败都不会"卡退了钱没退"）：
+
+    1. 读记录：不存在 → ``not_found``；已成交/流拍/已撤回 → ``already_settled``；
+       已到期（等后台结算）→ ``already_settled``（避免和结算任务抢同一场）；
+    2. **有最高出价但经济模块不可用 → 整体拒绝（``no_economy``）**，卡和钱都不动；
+    3. 条件更新把状态抢成 ``revoked``（``WHERE status='open' AND ends_at>?``）：
+       抢不到说明别人先动了 → ``already_settled``（这一步就是"绝不重复退钱"的闸门）；
+    4. ``economy.add`` 退买家金币；失败 → 把状态改回 ``open`` 并回滚（钱与卡都没动）；
+    5. 卡退回卖家（``store.with_lock(seller)`` + ``keys`` 去重 + 清拍卖镜像）。
+    """
+    row = await asyncio.to_thread(audit.auction_row, auction_id)
+    if row is None:
+        return {'ok': False, 'reason': 'not_found', 'detail': None,
+                'error': '没有这个拍卖（可能已被删除）'}
+    status = row['status']
+    if status != 'open':
+        return {'ok': False, 'reason': 'already_settled', 'detail': row,
+                'error': f'这场拍卖已经结束（{AUCTION_STATUS_TEXT.get(status, status)}），不能撤回'}
+    now = int(time.time())
+    if int(row['ends_at']) <= now:
+        return {'ok': False, 'reason': 'already_settled', 'detail': row,
+                'error': '这场拍卖已经到期，等后台结算，不能再撤回'}
+    price = int(row['top_bid'] or 0)
+    bidder = str(row['top_bidder'] or '')
+    has_bid = bool(price and bidder)
+    if has_bid and not api.economy_ready():
+        return {'ok': False, 'reason': 'no_economy', 'detail': row,
+                'error': '经济模块未加载：退不了买家金币，这次撤回整体取消（卡和钱都没动）'}
+    if not await asyncio.to_thread(audit.mark_auction_revoked, auction_id, now):
+        return {'ok': False, 'reason': 'already_settled',
+                'detail': await asyncio.to_thread(audit.auction_row, auction_id),
+                'error': '这场拍卖已经被结算或撤回过了'}
+    refunded = 0
+    try:
+        if has_bid:
+            economy = api.module('economy')
+            try:
+                appid = economy.default_appid()
+            except Exception:
+                appid = ''
+            try:
+                await economy.add(appid, bidder, price, 'auction_revoke',
+                                  detail=f'auction#{auction_id} {row["pack"]}')
+            except Exception as error:
+                await asyncio.to_thread(audit.unmark_auction_revoked, auction_id)
+                runtime.log.exception(f'撤回拍卖 #{auction_id} 退款失败，已回滚状态')
+                return {'ok': False, 'reason': 'refund_failed', 'detail': str(error),
+                        'error': '退买家金币失败，这次撤回已回滚（卡和钱都没动）'}
+            refunded = price
+        added = await asyncio.to_thread(_give_card_to, row['uid'], row['pack'], auction_id)
+    except Exception as error:
+        runtime.log.exception(f'撤回拍卖 #{auction_id} 退卡失败')
+        audit.log('revoke_auction_error', actor=ADMIN_ACTOR, target=str(auction_id),
+                  detail=(f'买家已退 {refunded} 金币，但卡 {row["pack"]} 退回卖家失败：'
+                          f'{error}（需人工处理）'),
+                  **{'id': row['id'], 'card': row['pack'], 'seller': row['uid'],
+                     'buyer': bidder, 'refunded': refunded})
+        return {'ok': False, 'reason': 'card_failed', 'detail': str(error),
+                'error': f'买家已退 {refunded} 金币，但卡退回卖家失败，请人工处理'}
+    detail = {'id': row['id'], 'card': row['pack'], 'seller': row['uid'],
+              'buyer': bidder, 'refund': refunded, 'returned_to_seller': added}
+    audit.log('revoke_auction', actor=ADMIN_ACTOR, target=str(row['id']),
+              detail=(f"撤回拍卖 #{row['id']}：{row['pack']} 退回 "
+                      f"{audit.mask_uid(row['uid'])}"
+                      + (f"，买家 {audit.mask_uid(bidder)} 退 {refunded} 金币" if refunded else '')),
+              **{'id': row['id'], 'card': row['pack'], 'seller': row['uid'],
+                 'buyer': bidder, 'refund': refunded, 'returned': added})
+    return {'ok': True, 'reason': None, 'error': None, 'detail': detail, **detail}
+
+
+def _revoke_status(reason) -> int:
+    """撤销类接口的 reason → HTTP 状态码（``None`` 表示成功）。"""
+    if not reason:
+        return 200
+    return REVOKE_STATUS_CODE.get(str(reason), 400)
+
+
+# ---- 读接口 ---------------------------------------------------------------
+
+
+@register_route('GET', ADMIN_WHOAMI_PATH)
+@_cors_wrap
+async def api_admin_whoami(request: web.Request):
+    """``GET /admin/whoami``：页面打开先调它验身份（403 就整页显示"无权访问"）。"""
+    openid, denied = await _admin_guard(request)
+    if denied is not None:
+        return denied
+    try:
+        summary = await asyncio.to_thread(audit.stats)
+    except Exception:
+        summary = {'logs': 0, 'shares': 0, 'last_ts': 0}
+    return _reply({'ok': True, 'reason': None, 'detail': None, 'admin': True,
+                   'openid': auth.mask_openid(openid), 'user_id': openid,
+                   'logs': summary.get('logs') or 0,
+                   'shares': summary.get('shares') or 0,
+                   'economy': api.economy_ready(),
+                   'modules': {'collection': api.module('collection') is not None,
+                               'auction': api.module('auction') is not None}})
+
+
+@register_route('GET', ADMIN_PLAYERS_PATH)
+@_cors_wrap
+async def api_admin_players(request: web.Request):
+    """``GET /admin/players?q=&page=&size=``：玩家列表（分页 + 按用户 ID 搜索）。"""
+    openid, denied = await _admin_guard(request)
+    if denied is not None:
+        return denied
+    keyword = str(request.query.get('q') or '').strip()
+    page, size = _admin_page_params(request)
+    try:
+        payload = await asyncio.to_thread(audit.players, keyword, page, size)
+        await _fill_coins(payload.get('items') or [])
+    except Exception:
+        runtime.log.exception('管理后台读取玩家列表失败')
+        return _fail('error', '读取玩家列表失败，请稍后再试', 500)
+    return _reply({'ok': True, 'reason': None, 'detail': None,
+                   'economy': api.economy_ready(), **payload})
+
+
+@register_route('GET', ADMIN_PLAYER_PATH)
+@_cors_wrap
+async def api_admin_player(request: web.Request):
+    """``GET /admin/player?id=&q=&page=&size=``：一个玩家的档案 + 卡牌列表（可搜索分页）。"""
+    openid, denied = await _admin_guard(request)
+    if denied is not None:
+        return denied
+    target = str(request.query.get('id') or '').strip()
+    if not target:
+        return _fail('invalid', '缺少玩家 id', 400)
+    keyword = str(request.query.get('q') or '').strip()
+    page, size = _admin_page_params(request, ADMIN_CARD_PAGE_SIZE)
+    row = await asyncio.to_thread(audit.player, target)
+    if row is None:
+        return _fail('not_found', '没有这个玩家的存档', 404)
+    try:
+        cards = await asyncio.to_thread(_admin_cards, row['user_id'], row['save'],
+                                        keyword, page, size)
+    except Exception:
+        runtime.log.exception('管理后台读取玩家卡牌失败')
+        return _fail('error', '读取玩家卡牌失败，请稍后再试', 500)
+    coins = await _balance_of(row['user_id'])
+    user = {'user_id': row['user_id'], 'uid_masked': audit.mask_uid(row['user_id']),
+            'cards': audit.card_count(row['save']),
+            'level': audit.level_of(row['save']),
+            'coins': coins, 'updated_at': row['updated_at'], 'time': row['time']}
+    return _reply({'ok': True, 'reason': None, 'detail': None, 'user': user,
+                   'economy': api.economy_ready(), **cards})
+
+
+@register_route('GET', ADMIN_LOGS_PATH)
+@_cors_wrap
+async def api_admin_logs(request: web.Request):
+    """``GET /admin/logs?kind=&page=&size=``：操作日志（按类型过滤 + 分页）。"""
+    openid, denied = await _admin_guard(request)
+    if denied is not None:
+        return denied
+    kind = str(request.query.get('kind') or '').strip()
+    page, size = _admin_page_params(request, ADMIN_LOG_PAGE_SIZE)
+    try:
+        items = await asyncio.to_thread(audit.query, kind or None, None, size, page * size)
+        total = await asyncio.to_thread(audit.count, kind or None)
+        kind_list = await asyncio.to_thread(audit.kinds)
+    except Exception:
+        runtime.log.exception('管理后台读取操作日志失败')
+        return _fail('error', '读取操作日志失败，请稍后再试', 500)
+    pages = max(1, (total + size - 1) // size)
+    page = max(0, min(pages - 1, page))
+    return _reply({'ok': True, 'reason': None, 'detail': None, 'items': items,
+                   'total': total, 'page': page, 'pages': pages, 'size': size,
+                   'kind': kind, 'kinds': kind_list})
+
+
+@register_route('GET', ADMIN_KINDS_PATH)
+@_cors_wrap
+async def api_admin_kinds(request: web.Request):
+    """``GET /admin/kinds``：日志类型列表（下拉框用）。"""
+    openid, denied = await _admin_guard(request)
+    if denied is not None:
+        return denied
+    items = await asyncio.to_thread(audit.kinds)
+    return _reply({'ok': True, 'reason': None, 'detail': None, 'items': items,
+                   'total': len(items)})
+
+
+@register_route('GET', ADMIN_SHARES_PATH)
+@_cors_wrap
+async def api_admin_shares(request: web.Request):
+    """``GET /admin/shares?page=&status=``：分享记录（礼物码 / 发起人 / 卡 / 状态）。"""
+    openid, denied = await _admin_guard(request)
+    if denied is not None:
+        return denied
+    status = str(request.query.get('status') or '').strip()
+    page, size = _admin_page_params(request)
+    try:
+        payload = await asyncio.to_thread(audit.list_shares, page, size, status or None)
+    except Exception:
+        runtime.log.exception('管理后台读取分享记录失败')
+        return _fail('error', '读取分享记录失败，请稍后再试', 500)
+    for item in payload.get('items') or []:
+        item.update(_card_brief_of(item.get('card')))
+        item['sharer_masked'] = audit.mask_uid(item.get('sharer'))
+        item['claimer_masked'] = (audit.mask_uid(item['claimer'])
+                                  if item.get('claimer') else '')
+        item['status_text'] = SHARE_STATUS_TEXT.get(item.get('status'),
+                                                    item.get('status') or '')
+        item['revocable'] = item.get('status') != audit.SHARE_REVOKED
+    return _reply({'ok': True, 'reason': None, 'detail': None,
+                   'status_text': SHARE_STATUS_TEXT, **payload})
+
+
+@register_route('GET', ADMIN_AUCTIONS_PATH)
+@_cors_wrap
+async def api_admin_auctions(request: web.Request):
+    """``GET /admin/auctions?status=&page=``：拍卖列表（进行中/已成交/流拍/已撤回）。"""
+    openid, denied = await _admin_guard(request)
+    if denied is not None:
+        return denied
+    status = str(request.query.get('status') or '').strip()
+    page, size = _admin_page_params(request)
+    try:
+        payload = await asyncio.to_thread(audit.auctions, status or None, page, size)
+    except Exception:
+        runtime.log.exception('管理后台读取拍卖列表失败')
+        return _fail('error', '读取拍卖列表失败，请稍后再试', 500)
+    now = int(time.time())
+    for item in payload.get('items') or []:
+        item.update(_card_brief_of(item.get('pack')))
+        item['status_text'] = AUCTION_STATUS_TEXT.get(item.get('status'),
+                                                      item.get('status') or '')
+        item['remaining'] = max(0, int(item.get('ends_at') or 0) - now)
+        item['revocable'] = bool(item.get('status') == 'open'
+                                 and int(item.get('ends_at') or 0) > now)
+    return _reply({'ok': True, 'reason': None, 'detail': None, 'now': now,
+                   'economy': api.economy_ready(), 'status_text': AUCTION_STATUS_TEXT,
+                   **payload})
+
+
+# ---- 撤销（写接口）--------------------------------------------------------
+
+
+@register_route('POST', ADMIN_REVOKE_SHARE_PATH)
+@_cors_wrap
+async def api_admin_revoke_share(request: web.Request):
+    """``POST /admin/revoke/share`` ``{code}``：取消分享，把卡退回原分享者。"""
+    openid, denied = await _admin_guard(request)
+    if denied is not None:
+        return denied
+    payload = await _read_json(request)
+    if payload is None:
+        return _fail('invalid', '请求体不是合法 JSON', 400)
+    code = str(payload.get('code') or '').strip()
+    if not code:
+        return _fail('invalid', '缺少 code（礼物码）', 400)
+    try:
+        result = await asyncio.to_thread(_revoke_share, code)
+    except Exception:
+        runtime.log.exception('撤销分享失败')
+        return _fail('error', '撤销分享失败，请稍后再试', 500)
+    return _reply(result, _revoke_status(result.get('reason')))
+
+
+@register_route('POST', ADMIN_REVOKE_AUCTION_PATH)
+@_cors_wrap
+async def api_admin_revoke_auction(request: web.Request):
+    """``POST /admin/revoke/auction`` ``{id}``：撤回拍卖，退买家金币 + 卡退回卖家。"""
+    openid, denied = await _admin_guard(request)
+    if denied is not None:
+        return denied
+    payload = await _read_json(request)
+    if payload is None:
+        return _fail('invalid', '请求体不是合法 JSON', 400)
+    auction_id = _int_of(payload.get('id'), 0)
+    if auction_id <= 0:
+        return _fail('invalid', '缺少合法的 id（拍卖编号）', 400)
+    try:
+        result = await _revoke_auction(auction_id)
+    except Exception:
+        runtime.log.exception('撤回拍卖失败')
+        return _fail('error', '撤回拍卖失败，请稍后再试', 500)
+    return _reply(result, _revoke_status(result.get('reason')))
+
+
+@register_route('OPTIONS', ADMIN_REVOKE_SHARE_PATH, auth=False)
+@register_route('OPTIONS', ADMIN_REVOKE_AUCTION_PATH, auth=False)
+async def api_admin_preflight(request: web.Request):
+    """管理后台写接口的跨域预检（同源部署用不到，托管到外部域名时才需要）。"""
+    return await api_preflight(request)
+
+
+def register_admin_page() -> None:
+    """注册管理后台页面（``register()`` 调用；重复调用无副作用）。"""
+    register_page(
+        key=ADMIN_PAGE_KEY,
+        label=ADMIN_PAGE_LABEL,
+        source='plugin',
+        source_name='bcards100',
+        html_file=runtime.resource_path('assets/admin.html'),
+        icon='shield',
+    )
+
+
+def unregister_admin() -> None:
+    """注销管理后台页面与全部 admin 路由（``on_unload`` 调用）。"""
+    unregister_page(ADMIN_PAGE_KEY)
+    for method, path, _handler in admin_routes():
+        unregister_route(method, path)
+
+
+def admin_routes() -> list:
+    """管理后台的路由表 ``[(method, path, handler)]``（``web_demo`` 与测试复用）。"""
+    return [
+        ('GET', ADMIN_WHOAMI_PATH, api_admin_whoami),
+        ('GET', ADMIN_PLAYERS_PATH, api_admin_players),
+        ('GET', ADMIN_PLAYER_PATH, api_admin_player),
+        ('GET', ADMIN_LOGS_PATH, api_admin_logs),
+        ('GET', ADMIN_KINDS_PATH, api_admin_kinds),
+        ('GET', ADMIN_SHARES_PATH, api_admin_shares),
+        ('GET', ADMIN_AUCTIONS_PATH, api_admin_auctions),
+        ('POST', ADMIN_REVOKE_SHARE_PATH, api_admin_revoke_share),
+        ('POST', ADMIN_REVOKE_AUCTION_PATH, api_admin_revoke_auction),
+        ('OPTIONS', ADMIN_REVOKE_SHARE_PATH, api_admin_preflight),
+        ('OPTIONS', ADMIN_REVOKE_AUCTION_PATH, api_admin_preflight),
     ]

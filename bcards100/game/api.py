@@ -35,7 +35,9 @@ handler 只调用本模块的函数，从不直接 import ``packs`` / ``market``
     game.level      : apply_exp(level_state, tiers) / level_weights(lv) / exp_for_cards(tiers)
     game.wishes     : apply_wish(person, wish_id)
     game.trophy     : trophies(save) / state(save)
-    game.collection : binder(...) / list_cards(...)
+    game.collection : binder(...) / list_cards(...) / remove_card(save, key)
+                      / restore_card(save, undo)   # 分享 = 把卡移出存档
+    game.auction    : locked_of(save, user_id) / open_of_card(card)   # 拍卖中的卡不能分享
     game.save       : fresh_save() / normalize(data) / export_save(data) / import_save(text)
 """
 
@@ -49,8 +51,9 @@ import time
 from functools import lru_cache
 
 from .. import runtime
+from . import audit
 from . import data as game_data
-from . import identity, store
+from . import identity, ledger, store
 
 #: 玩法模块名（与 ``game/`` 下的文件名一致）
 MODULE_NAMES = ('packs', 'market', 'gift', 'level', 'wishes', 'trophy', 'collection', 'save')
@@ -289,6 +292,53 @@ def _add_to_save(save: dict, persons) -> list[int]:
 
 
 # ---------------------------------------------------------------------------
+# 服务端发放记账（S2：game.ledger，存档增量校验的权威依据）
+#
+# 原则：**只要服务端真给了东西，就记一行**。网页上传存档时 game.validate 会拿这本账
+# 去判断"多出来的包/卡是不是服务端发过的"，所以这里漏记的后果是"玩家自己吃亏"
+# （下次上传被当成作弊削掉），多记的后果是"放宽一点点"——因此宁可多记。
+# 记账点全部放在 game/api.py 的这些出口上（QQ 指令与网页接口共用同一条路径），
+# 不放在 handler 里，避免同一笔发放被记两次。
+# ---------------------------------------------------------------------------
+
+
+def _pack_counts(save: dict) -> dict[str, int]:
+    """存档里的卡包数量表（只认正整数）。"""
+    packs = save.get('packs') if isinstance(save, dict) else None
+    out: dict[str, int] = {}
+    if isinstance(packs, dict):
+        for key, value in packs.items():
+            if isinstance(value, int) and not isinstance(value, bool) and value > 0:
+                out[key] = value
+    return out
+
+
+def _record_pack_grants(user_id, before: dict, after: dict, kind: str) -> None:
+    """把"这次动作让存档里多出来的卡包"写进服务端账本。
+
+    用"前后差值"而不是"按规则推算"：免费包/货架包/商店包给的张数各不相同，
+    差值法对任何路径都成立，也不会因为规则改动而错账。
+    """
+    try:
+        after_counts = _pack_counts(after)
+        for pack_key, count in after_counts.items():
+            delta = count - int(before.get(pack_key) or 0)
+            if delta > 0:
+                ledger.record_pack(user_id, pack_key, delta, kind=kind)
+    except Exception as error:      # 记账是旁路，绝不影响主流程
+        runtime.log.warning(f'卡包发放记账失败（{user_id}）：{error}')
+
+
+def _record_card_grant(user_id, card_key, kind: str) -> None:
+    """把"服务端发了一张卡"写进账本（礼物领取用）。"""
+    try:
+        if isinstance(card_key, str) and card_key:
+            ledger.record_card(user_id, card_key, kind=kind)
+    except Exception as error:
+        runtime.log.warning(f'卡片发放记账失败（{user_id}）：{error}')
+
+
+# ---------------------------------------------------------------------------
 # 降级抽卡（玩法模块未就绪时的演示实现）
 # ---------------------------------------------------------------------------
 
@@ -442,6 +492,10 @@ def open_pack(user_id, pack_key: str | None = None, count: int | None = None) ->
             }
         result.setdefault('pack', target)
         result['elapsed_ms'] = int((time.time() - started) * 1000)
+        audit.log('draw', actor=user_id, target=str(result.get('pack') or ''),
+                  detail=f"抽出 {len(result.get('cards') or [])} 张",  # type: ignore[arg-type]
+                  pack=result.get('pack'), count=len(result.get('cards') or []),
+                  degraded=bool(result.get('degraded')))
         return result
 
 
@@ -698,6 +752,7 @@ async def claim_offer(user_id, index: int, now_ms: int | None = None, appid: str
     app = _appid_of(appid)
     with store.with_lock(uid):
         save = store.get_save(uid)
+        before_packs = _pack_counts(save)
         values = {'save': save, 'data': save, 'save_state': save,
                   'user_id': uid, 'uid': uid, 'now_ms': now, 'now': now}
         # 1) 读货架（与原版同一套规则：跨 slot 会重新铺货）
@@ -780,6 +835,10 @@ async def claim_offer(user_id, index: int, now_ms: int | None = None, appid: str
                        'balance': (paid or {}).get('balance'),
                        'detail': None, 'degraded': False})
         result['save'] = store.put_save(uid, save)
+        # S2：货架购买的包记进服务端账本
+        _record_pack_grants(uid, before_packs, save, ledger.KIND_SHOP)
+        audit.log('market_buy', actor=uid, target=key, detail=f'货架购买 {key}',
+                  cost=price, balance=result.get('balance'))
         return result
 
 
@@ -810,6 +869,7 @@ def _claim_market(user_id, name: str, index=None, now_ms=None) -> dict:
     now = int(now_ms if now_ms is not None else time.time() * 1000)
     with store.with_lock(user_id):
         save = store.get_save(user_id)
+        before_packs = _pack_counts(save)
         values = {'save': save, 'data': save, 'save_state': save,
                   'user_id': user_id, 'uid': user_id, 'now_ms': now, 'now': now}
         if index is not None:
@@ -822,6 +882,8 @@ def _claim_market(user_id, name: str, index=None, now_ms=None) -> dict:
         result = _normalize_claim(raw, save)
         if result.get('ok'):
             result['save'] = store.put_save(user_id, save)
+            # S2：市场免费渠道（基础包 / 等级黄金包）领到的包记进服务端账本
+            _record_pack_grants(user_id, before_packs, save, ledger.KIND_CLAIM)
         return result
 
 
@@ -1229,22 +1291,125 @@ def profile(user_id) -> dict:
 # ---------------------------------------------------------------------------
 
 
-def share_code(user_id, uid) -> str:
-    """给一张卡生成礼物码（25 位 base32，5×5 分组）。
+def _auction_of_card(save: dict, key: str, user_id) -> dict | None:
+    """这张卡是不是**正挂在拍卖行**里（是则返回那条拍卖记录的摘要）。
 
-    ``uid`` 可以是卡数据、``'id:age'`` 或卡牌编号；无法识别或礼物模块缺失时返回 ``''``。
+    只认"自己挂的"那一条：卡键是 ``id:age``，不同用户可能拥有同一个卡键，
+    按卡键全局匹配会把别人的拍卖算到自己头上。
+    """
+    auction = module('auction')
+    if auction is None:
+        return None
+    found = None
+    locked = getattr(auction, 'locked_of', None)
+    if locked is not None:
+        try:
+            locks = locked(save, user_id) or {}
+            if key in locks:
+                found = {'id': locks.get(key), 'key': key, 'uid': str(user_id or '')}
+        except Exception as error:  # 拍卖模块坏了也不该把分享打挂
+            runtime.log.warning(f'拍卖锁检查失败: {error}')
+    if found is not None:
+        return found
+    opener = getattr(auction, 'open_of_card', None)
+    if opener is None:
+        return None
+    try:
+        row = opener(key)
+    except Exception as error:
+        runtime.log.warning(f'拍卖记录查询失败: {error}')
+        return None
+    if isinstance(row, dict) and str(row.get('uid') or '') == str(user_id or ''):
+        return row
+    return None
+
+
+def share_card(user_id, uid) -> dict:
+    """把一张卡**转移**给别人：生成礼物码，并立刻把它从分享者的收藏里移出。
+
+    「分享 = 送出」：码生成成功的那一刻，这张卡就已经不在分享者图鉴里了；对方
+    ``claim_gift`` 领到之后才进他的收藏。码一直没人领，这张卡就悬空消失
+    （符合"分享出去就失去"的语义，不做回收）。
+
+    一致性：**移除卡片与写库在同一个** ``store.with_lock(user_id)`` 里完成，
+    不会出现"码生成了、卡还在"；``put_save`` 失败会把卡按原位置放回去并返回
+    ``reason='store'``。正在拍卖的卡直接拒绝（``reason='auctioning'``），
+    因为它的归属已经交给拍卖行了。
+
+    参数 ``uid`` 可以是卡数据、``'id:age'`` 或卡牌编号。
+
+    返回 ``{'ok','reason','detail','degraded','person','key','code','save','total',
+    'auction'}``；``reason`` 可能是 ``'invalid'``（编号认不出）/ ``'pending'``
+    （礼物模块缺失）/ ``'not_owned'``（图鉴里没有这张卡）/ ``'auctioning'``/
+    ``'encode'``（编码失败，卡未动）/ ``'store'``（落库失败，已回滚）/
+    ``'error'``（收藏模块缺失，分享整体取消，卡未动）。
     """
     person = person_of(uid)
+    base = {'ok': False, 'reason': None, 'detail': None, 'degraded': False,
+            'person': person, 'key': None, 'code': '', 'save': None,
+            'total': 0, 'auction': None}
     if person is None:
-        return ''
+        return {**base, 'reason': 'invalid', 'detail': '编号认不出来'}
+    key = person_key_of(person)
+    if not key:
+        return {**base, 'reason': 'invalid', 'detail': '卡数据里没有 id/age'}
+    base['key'] = key
     gift = module('gift')
     if gift is None or not hasattr(gift, 'encode'):
-        return ''
-    try:
-        return str(gift.encode(person))
-    except Exception as error:
-        runtime.log.warning(f'生成礼物码失败: {error}')
-        return ''
+        return {**base, 'reason': 'pending', 'degraded': True}
+    collection = module('collection')
+    remove = getattr(collection, 'remove_card', None) if collection is not None else None
+    restore = getattr(collection, 'restore_card', None) if collection is not None else None
+    if remove is None or restore is None:
+        # game.collection 缺失时宁可整条分享失败，也不要在"移不掉卡"的情况下发出码
+        return {**base, 'reason': 'error', 'degraded': True,
+                'detail': 'game.collection 不可用，分享已取消'}
+    with store.with_lock(user_id):
+        save = store.get_save(user_id)
+        base['save'] = save
+        auction = _auction_of_card(save, key, user_id)
+        if auction is not None:
+            return {**base, 'reason': 'auctioning', 'auction': auction}
+        if key not in set(_card_keys(save)):
+            return {**base, 'reason': 'not_owned'}
+        try:
+            code = str(gift.encode(person))
+        except Exception as error:
+            runtime.log.warning(f'生成礼物码失败: {error}')
+            return {**base, 'reason': 'encode', 'detail': str(error)}
+        index = _collect_index_of(save, person)
+        person = dict(person)
+        if index:
+            person['collectIndex'] = index
+        base['person'] = person
+        undo = remove(save, key)
+        if undo is None:  # keys 与 cards 都没这张卡（正常不会走到）
+            return {**base, 'reason': 'not_owned'}
+        try:
+            save = store.put_save(user_id, save)
+        except Exception as error:
+            # 码已经算出来了，但存档没写进去 → 必须把卡放回去，不能"码在外、卡没了"
+            runtime.log.exception('分享落库失败，回滚这张卡')
+            try:
+                restore(save, undo)
+                store.put_save(user_id, save)
+            except Exception:
+                runtime.log.exception('分享回滚失败（请用 /导入 恢复存档）')
+            return {**base, 'reason': 'store', 'detail': str(error)}
+        audit.log('share', actor=user_id, target=key,
+                  detail=f'分享礼物码 {code}（卡已移出图鉴）', code=code, card=key)
+        audit.record_share(code, user_id, key)
+        return {'ok': True, 'reason': None, 'detail': None, 'degraded': False,
+                'person': person, 'key': key, 'code': code, 'save': save,
+                'total': len(_card_keys(save)), 'auction': None}
+
+
+def share_code(user_id, uid) -> str:
+    """兼容旧调用：只返回礼物码字符串（内部走 :func:`share_card`，**同样会把卡送出去**）。
+
+    无法分享时返回 ``''``。新代码请直接用 :func:`share_card` 拿原因码。
+    """
+    return str(share_card(user_id, uid).get('code') or '')
 
 
 def claim_gift(user_id, code: str) -> dict:
@@ -1316,6 +1481,11 @@ def claim_gift(user_id, code: str) -> dict:
                 counters['gifts'] = int(counters.get('gifts') or 0) + 1
         apply_level_growth(save, [person])
         save = store.put_save(user_id, save)
+        # S2：礼物码领到的卡记进服务端账本
+        _record_card_grant(user_id, key, ledger.KIND_GIFT)
+    audit.log('gift', actor=user_id, target=key, detail=f'领取礼物码 {code}',
+              code=code, card=key)
+    audit.claim_share(code, user_id)
     return {'ok': True, 'reason': None, 'detail': None, 'degraded': False,
             'person': person, 'save': save, 'added': True,
             'daily_used': used + 1, 'daily_limit': limit}
@@ -1402,7 +1572,7 @@ def _serial_of(person: dict) -> str:
     except Exception:
         pass
     try:
-        return f"{int(person['id']):011d}-{int(person['age']):04d}"
+        return f"{int(person['id']):013d}-{int(person['age']):04d}"
     except (KeyError, TypeError, ValueError):
         return ''
 
@@ -1457,15 +1627,59 @@ def export_text(user_id) -> str:
 
 
 def import_text(user_id, text: str) -> dict:
-    """导入存档文本，返回 ``{'ok','save','reason','detail'}``。"""
+    """导入存档文本，返回 ``{'ok','save','reason','detail','violations'}``。
+
+    S2 起，导入也要过一遍增量校验（:func:`game.validate.validate_upload`）：
+    "/导入" 是玩家能自己塞存档的另一条入口（和网页的 ``POST /state`` 等价），
+    所以规则与网页那条完全一致 —— ``security.strict=false`` 时按服务端重算的值修正后
+    落库，``strict=true`` 时直接拒绝（``reason='invalid_save'``）。
+    """
+    # 先解析（不落库），再校验，最后才写库：避免"写进去了才发现是作弊档"
+    parse = getattr(store, '_from_text', None)
     try:
-        save = store.import_text(user_id, text)
+        parsed = parse(text) if parse is not None else None
     except ValueError as error:
         return {'ok': False, 'reason': 'invalid', 'detail': str(error), 'save': None}
     except Exception as error:
-        runtime.log.exception('导入存档失败')
+        runtime.log.exception('解析导入存档失败')
         return {'ok': False, 'reason': 'error', 'detail': str(error), 'save': None}
-    return {'ok': True, 'reason': None, 'detail': None, 'save': save}
+    if not isinstance(parsed, dict):        # 解析器不可用：退回"直通导入"
+        try:
+            save = store.import_text(user_id, text)
+        except ValueError as error:
+            return {'ok': False, 'reason': 'invalid', 'detail': str(error), 'save': None}
+        except Exception as error:
+            runtime.log.exception('导入存档失败')
+            return {'ok': False, 'reason': 'error', 'detail': str(error), 'save': None}
+        return {'ok': True, 'reason': None, 'detail': None, 'save': save, 'violations': []}
+    uid = str(user_id or '').strip() or 'unknown'
+    with store.with_lock(uid):
+        stored = store.get_save(uid)
+        try:
+            from . import validate as validate_module
+            outcome = validate_module.validate_upload(uid, parsed, stored)
+        except Exception as error:          # 校验自己坏了：不能卡住导入
+            runtime.log.warning(f'导入校验异常（{uid}），按原样导入：{error}')
+            outcome = {'ok': True, 'reason': None, 'save': parsed, 'violations': []}
+        violations = outcome.get('violations') or []
+        if not outcome.get('ok'):
+            return {'ok': False, 'reason': outcome.get('reason') or 'invalid_save',
+                    'detail': '存档里有服务端解释不了的增量，已拒绝导入',
+                    'save': stored, 'violations': violations}
+        save = store.put_save(uid, outcome.get('save') or parsed)
+        try:
+            ledger.snapshot_baseline(uid, save)
+        except Exception as error:
+            runtime.log.warning(f'导入后写账本基线失败（{uid}）：{error}')
+    detail = None
+    if violations:
+        try:
+            from . import validate as validate_module
+            detail = '已按服务端数据修正：' + validate_module.violation_text(violations)
+        except Exception:
+            detail = '已按服务端数据修正'
+    return {'ok': True, 'reason': None, 'detail': detail, 'save': save,
+            'violations': violations}
 
 
 def reset(user_id) -> dict:
@@ -1566,6 +1780,7 @@ async def shop_buy(user_id, pack_key, count=1, appid: str = '') -> dict:
     uid = str(user_id or '').strip() or 'unknown'
     with store.with_lock(uid):
         save = store.get_save(uid)
+        before_packs = _pack_counts(save)
         try:
             result = await shop.buy(save, uid, pack_key, count, appid=_appid_of(appid))
         except Exception as error:
@@ -1574,7 +1789,15 @@ async def shop_buy(user_id, pack_key, count=1, appid: str = '') -> dict:
                            kind=None, count=0)
         if result.get('ok'):
             store.put_save(uid, save)
+            # S2：金币商店买到的包记进服务端账本
+            _record_pack_grants(uid, before_packs, save, ledger.KIND_SHOP)
     result.update({'detail': None, 'degraded': False})
+    audit.log('shop_buy', actor=uid, target=str(result.get('pack') or pack_key),
+              detail=(f"买 {result.get('count') or count} 个 {result.get('kind') or pack_key}"
+                      f"，花了 {result.get('cost') or 0} 金币" if result.get('ok')
+                      else f"买包失败：{result.get('reason')}"),
+              ok=bool(result.get('ok')), reason=result.get('reason'),
+              cost=result.get('cost') or 0, count=result.get('count') or 0)
     return result
 
 
@@ -1735,6 +1958,11 @@ async def auction_create(user_id, seller, card, start_price, hours=None,
     result.update({'detail': None, 'degraded': False})
     if result.get('card'):
         result['name'] = _card_brief(result['card'])['name']
+    audit.log('auction_create', actor=user_id, target=str(result.get('id') or ''),
+              detail=(f"上架 {result.get('card')}，起拍 {result.get('start_price')} 金币"
+                      if result.get('ok') else f"上架失败：{result.get('reason')}"),
+              ok=bool(result.get('ok')), card=result.get('card'),
+              price=result.get('start_price') or 0)
     return result
 
 
@@ -1773,6 +2001,10 @@ async def auction_bid(user_id, auction_id, amount, appid: str = '') -> dict:
         result['card'] = (row or {}).get('pack')
         if result['card']:
             result['name'] = _card_brief(result['card'])['name']
+    audit.log('auction_bid', actor=user_id, target=str(auction_id),
+              detail=(f"出价 {result.get('amount')} 金币" if result.get('ok')
+                      else f"出价失败：{result.get('reason')}"),
+              ok=bool(result.get('ok')), amount=result.get('amount') or 0)
     return result
 
 
@@ -1789,8 +2021,15 @@ async def auction_settle(now=None, appid: str = '') -> dict:
     result.update({'reason': None, 'detail': None, 'degraded': False})
     for item in result.get('sold') or []:
         item.update(_card_brief(item.get('card')))
+        audit.log('auction_settle', actor='settle', target=str(item.get('id') or ''),
+                  detail=(f"成交：{item.get('card')} 归 {item.get('buyer')}，"
+                          f"{item.get('amount')} 金币（税 {item.get('fee')}）"),
+                  result='sold', card=item.get('card'), amount=item.get('amount') or 0)
     for item in result.get('unsold') or []:
         item.update(_card_brief(item.get('card')))
+        audit.log('auction_settle', actor='settle', target=str(item.get('id') or ''),
+                  detail=f"流拍：{item.get('card')} 退回 {item.get('seller')}",
+                  result='unsold', card=item.get('card'))
     return result
 
 

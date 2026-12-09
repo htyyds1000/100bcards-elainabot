@@ -22,7 +22,7 @@ from . import runtime
 __plugin_meta__ = {
     'name': '1000亿分之一',
     'version': '0.1.0',
-    'author': '移植自 eric-thy/100bcards（MIT）',
+    'author': 'bcards100',
     'description': (
         '把 1000亿分之一（1 in 100 Billion）卡牌玩法搬进 QQ：'
         '抽卡、卡包、15 分钟市场、图鉴、奖杯、等级、礼物码与分享卡，'
