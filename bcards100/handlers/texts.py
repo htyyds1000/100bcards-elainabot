@@ -258,6 +258,16 @@ COPYRIGHT = ''  # 需要时可填一行署名，留空则不显示
 HELP_FOOTER = f'{BRAND} · {COPYRIGHT}'.strip(' ·')
 HELP_CHANNEL_TIP = '群里 @我 发指令，单聊直接发也可以～'
 
+# ---- 指令前缀（对应配置 command.prefix / command.require_prefix）----
+#: 帮助正文里的「本插件指令前缀：…」那一行
+HELP_PREFIX_LINE = '本插件指令前缀：{prefix}'
+#: 前缀为空（不需要前缀）时的说法
+PREFIX_NONE = '（无，直接发指令）'
+#: 消息看起来是本插件指令、但没带前缀时的提示（由 handlers/prefix.py 发出）
+PREFIX_REQUIRED = '⚠️ 请加指令前缀：{prefix}，例如 {prefix}抽卡'
+#: ``/设置`` 里说明前缀的一行
+SETTINGS_PREFIX_LINE = '指令前缀：{prefix} · 必须带前缀：{require}'
+
 #: 按钮数据前缀
 PREFIX = 'bc:'
 
@@ -546,6 +556,7 @@ def settings_lines(config: dict, module_ready: dict, save_stats: dict,
     render = config.get('render') or {}
     gameplay = config.get('gameplay') or {}
     gift = config.get('gift') or {}
+    command = config.get('command') or {}
     pending = [name for name, ready in (module_ready or {}).items() if not ready]
     lines = [
         f"渲染：卡宽 {render.get('card_width')} · 分享 {render.get('share_width')} · "
@@ -554,6 +565,10 @@ def settings_lines(config: dict, module_ready: dict, save_stats: dict,
         f"显示等级：{'是' if render.get('show_level') else '否'}",
         f"开包张数：{gameplay.get('base_pack_size') or '按卡包'} · "
         f"市场刷新提示：{'开' if gameplay.get('market_refresh_hint') else '关'}",
+        SETTINGS_PREFIX_LINE.format(
+            prefix=command.get('prefix') or PREFIX_NONE,
+            require='是' if (command.get('require_prefix', True) and command.get('prefix')) else '否',
+        ),
         f"每日礼物上限：{gift.get('daily_limit')}",
         f"存档：{save_stats.get('users') or 0} 人 · schema v{save_stats.get('schema_version')}",
         f"图片缓存：内存 {cache_stats.get('memory_entries') or 0} 张 · "
@@ -563,9 +578,39 @@ def settings_lines(config: dict, module_ready: dict, save_stats: dict,
     return lines
 
 
-def help_lines() -> list[str]:
-    """帮助正文（图片与纯文本共用）。"""
-    return [HELP_CHANNEL_TIP, ''] + HELP_LINES
+def prefix_tip(prefix: str = '/') -> str:
+    """「本插件指令前缀：…」一行。"""
+    return HELP_PREFIX_LINE.format(prefix=prefix or PREFIX_NONE)
+
+
+def _with_prefix(line: str, prefix: str) -> str:
+    """把示例行里每个「指令词的 ``/``」换成配置里的前缀（空前缀＝干脆去掉）。
+
+    例如 prefix=``'100'`` 时，``'/奖杯 /等级 进度'`` → ``'100奖杯 100等级 进度'``；
+    而 ``'免费基础包 / 黄金包'`` 里的分隔符 ``/``（两边都是空格）保持不动。
+    """
+    out = []
+    for index, char in enumerate(line):
+        head_of_word = index == 0 or line[index - 1] == ' '
+        followed_by_word = index + 1 < len(line) and line[index + 1] != ' '
+        if char == '/' and head_of_word and followed_by_word:
+            out.append(prefix)
+            continue
+        out.append(char)
+    return ''.join(out)
+
+
+def help_lines(prefix: str = '/') -> list[str]:
+    """帮助正文（图片与纯文本共用）。
+
+    ``prefix`` 是当前配置的指令前缀：示例会跟着前缀走，并单独用一行说明
+    「本插件指令前缀：…」。
+    """
+    return [
+        HELP_CHANNEL_TIP,
+        prefix_tip(prefix),
+        '',
+    ] + [_with_prefix(line, prefix) for line in HELP_LINES]
 
 
 def _dw(text: str) -> int:

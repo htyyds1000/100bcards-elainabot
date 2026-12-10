@@ -164,6 +164,23 @@ def _live_entries():
     return list(live.values())
 
 
+def _live_interceptors():
+    """拦截器版本的 :func:`_live_entries`（按优先级从高到低）。"""
+    from core.plugin import decorators
+
+    live: dict[str, dict] = {}
+    for entry in list(decorators._pending_interceptors):
+        func = entry['func']
+        module_name = getattr(func, '__module__', '')
+        if 'bcards100' not in module_name:
+            continue
+        module = sys.modules.get(module_name)
+        if module is None or getattr(module, getattr(func, '__name__', ''), None) is not func:
+            continue
+        live[getattr(func, '__qualname__', '') or getattr(func, '__name__', '')] = entry
+    return sorted(live.values(), key=lambda item: -item.get('priority', 0))
+
+
 def _revive_handler_modules() -> None:
     """重新导入 handler 模块，让 ``@handler`` 装饰器按当前模块对象重新注册一遍。
 
@@ -177,7 +194,7 @@ def _revive_handler_modules() -> None:
     from core.plugin import decorators
 
     names = set()
-    for entry in list(decorators._pending_handlers):
+    for entry in list(decorators._pending_handlers) + list(decorators._pending_interceptors):
         module_name = str(getattr(entry['func'], '__module__', ''))
         if not module_name.startswith('plugins.bcards100.handlers'):
             continue
@@ -194,14 +211,43 @@ def _revive_handler_modules() -> None:
 def _collect_handlers():
     """从框架的待注册表里取出本插件注册的处理器（永远取当前活着的那一批）。"""
     picked = _live_entries()
-    if not picked:
+    if not picked or not _live_interceptors():
         _revive_handler_modules()
-        picked = _live_entries()
+        picked = _live_entries() or picked
     return picked
 
 
+async def _run_interceptors(event: FakeEvent) -> str | None:
+    """按框架的顺序先跑拦截器；返回终止分发的拦截器名（``None`` = 继续分发）。
+
+    拦截器可以改写 ``event.content``（指令前缀剥离就是这样做的），
+    所以必须跑在 handler 匹配之前。
+    """
+    entries = _live_interceptors()
+    if not entries:
+        _revive_handler_modules()
+        entries = _live_interceptors()
+    for entry in entries:
+        func = entry['func']
+        try:
+            result = func(event)
+            if asyncio.iscoroutine(result):
+                result = await result
+        except Exception as error:      # 与框架一致：拦截器抛错只记录，不终止
+            print(f'[warn] 拦截器 {getattr(func, "__name__", "?")} 出错：{error}')
+            continue
+        if result is True:
+            return getattr(func, '__name__', '') or '拦截器'
+    return None
+
+
 async def dispatch(event: FakeEvent) -> dict:
-    """按框架的匹配规则找一个处理器执行，返回执行信息。"""
+    """按框架的匹配规则（拦截器 → 处理器）执行，返回执行信息。"""
+    # 拦截器先跑：可能改写 event.content（前缀剥离）或直接终止分发（缺前缀提示）
+    blocked = await _run_interceptors(event)
+    if blocked:
+        return {'ok': True, 'handler': f'拦截器 {blocked}', 'intercepted': True}
+
     handlers = _collect_handlers()
     candidates = []
     for entry in handlers:
@@ -278,6 +324,7 @@ async def run_one(command: str, uid: str, *, interaction: bool = False) -> dict:
         'interaction': interaction,
         'ok': bool(result.get('ok')),
         'handler': result.get('handler'),
+        'intercepted': bool(result.get('intercepted')),
         'error': result.get('error'),
         'reason': result.get('reason'),
         'ms': result.get('ms'),
@@ -341,7 +388,9 @@ async def main_async(args) -> int:
             print(f'          → {path}')
         if report['images'] and not report['big_images']:
             print(f'          ⚠️ 图片都没超过 {MIN_IMAGE_BYTES // 1024}KB，可能是降级空图')
-        if not report['images'] and not report['requires_image']:
+        if report['intercepted']:
+            print('          （拦截器终止了分发：例如缺指令前缀时只回提示、不执行指令）')
+        elif not report['images'] and not report['requires_image']:
             print('          （纯文字指令，不要求出图）')
         print()
 

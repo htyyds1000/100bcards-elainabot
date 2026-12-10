@@ -961,7 +961,8 @@ async def act_import(event, text: str | None = None):
 
 async def act_help(event):
     """帮助：指令一览（出图 + 键盘）。"""
-    lines = texts.help_lines()
+    prefix = str(runtime.config_get('command.prefix', '/') or '')
+    lines = texts.help_lines(prefix)
     image = await _notice(texts.HELP_TITLE, lines)
     body = '\n'.join([texts.HELP_TITLE] + lines)
     await _send(event, image=image, caption=f'{texts.BRAND} · {texts.HELP_CHANNEL_TIP}',
