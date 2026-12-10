@@ -24,10 +24,8 @@ DEFAULT_CONFIG = {
     'enabled': True,
     # 指令前缀：所有指令统一加同一个前缀，由 handlers/prefix.py 的拦截器剥离
     'command': {
-        # '/'、'#'、'100'、'!' 等任意字符串；空字符串 '' ＝ 不需要前缀
+        # '/'、'#'、'100'、'bot'、'你好' 等任意字符串；空字符串 '' ＝ 不需要前缀
         'prefix': '/',
-        # true＝必须带前缀；false＝带不带都能触发；prefix 为空时自动等同 false
-        'require_prefix': True,
     },
     'render': {
         'card_width': 760,
@@ -102,12 +100,8 @@ CONFIG_COMMENTS = {
     'command': {
         '__desc__': '指令前缀（所有指令统一加同一个前缀，由 handlers/prefix.py 拦截器剥离）',
         'prefix': (
-            "指令前缀：任意字符串，例如 '/'、'#'、'100'、'!'；"
-            '空字符串表示不需要前缀（此时 require_prefix 自动等于 false）'
-        ),
-        'require_prefix': (
-            'true＝必须带前缀：用户发「抽卡」这种不带前缀的指令时只回一句"请加指令前缀：…"提示；'
-            'false＝带不带前缀都能触发'
+            "指令前缀：任意字符串，例如 '/'、'#'、'100'、'bot'、'你好'（中文也行）；"
+            '只有带前缀的指令才会触发，不带前缀的一律不处理；空字符串表示不需要前缀'
         ),
     },
     'render': {

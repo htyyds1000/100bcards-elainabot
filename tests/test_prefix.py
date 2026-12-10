@@ -1,12 +1,10 @@
-"""指令前缀（``command.prefix`` / ``command.require_prefix``）测试。
+"""指令前缀（``command.prefix``）测试。
 
-覆盖：
-* 带前缀触发（``/``、``#``、``100`` 三种前缀，含"前缀 + 空格"）；
-* 不带前缀时给一句「请加指令前缀」提示，并且**不再执行指令**；
-* 普通聊天放行（不提示、不拦截）；
-* ``prefix: ''`` 与 ``require_prefix: false`` 时带不带都触发；
-* 拦截器只改 ``event.content``，不碰按钮回调（``bc:xxx``）；
-* 帮助正文里的前缀说明。
+语义（定稿）：
+* 前缀是**任意字符串**：``/``、``#``、``100``、``bot``、``你好`` 都行；
+* **只有带前缀的指令才触发**（前缀后允许空格）；
+* 不带前缀的消息**完全不处理**：不回复、不执行、直接放行；
+* ``prefix: ''`` ＝ 不需要前缀，裸指令也能用。
 
 跑法（在 elainabot 目录下）::
 
@@ -45,12 +43,11 @@ def _run(coro):
     return asyncio.run(coro)
 
 
-def _set(prefix_value, require_value=True) -> None:
-    """改前缀配置（每次用例都是独立的临时数据目录，不会污染真实存档）。"""
+def _set(prefix_value) -> None:
+    """改前缀配置（每个用例都是独立临时数据目录，不会污染真实存档）。"""
     from plugins.bcards100 import runtime
 
     assert runtime.set_config('command.prefix', prefix_value) is not False
-    assert runtime.set_config('command.require_prefix', require_value) is not False
     runtime.invalidate_config()
 
 
@@ -66,190 +63,238 @@ def _replies(event) -> str:
 
 
 # ---------------------------------------------------------------------------
-# 1. 带前缀 → 正常触发
+# 1. 带前缀 → 触发（含"前缀 + 空格"、中文前缀、带参数）
 # ---------------------------------------------------------------------------
 
 
-@pytest.mark.parametrize('command', ['/抽卡', '#抽卡', '100抽卡'])
-def test_prefixed_command_triggers(data_dir, dev_run, command):
-    """三种前缀（'/'、'#'、'100' 轮换）都能触发 /抽卡 并出大图。"""
-    prefix = {'/抽卡': '/', '#抽卡': '#', '100抽卡': '100'}[command]
+@pytest.mark.parametrize('prefix,command', [
+    ('/', '/抽卡'),
+    ('#', '#抽卡'),
+    ('100', '100抽卡'),
+    ('你好', '你好抽卡'),
+    ('bot', 'bot抽卡'),
+])
+def test_prefixed_command_triggers(data_dir, dev_run, prefix, command):
+    """各种前缀（含中文、字母）都能触发抽卡并出大图。"""
     _set(prefix)
     report = _run(dev_run.run_one(command, 'prefix-user'))
     assert report['ok'], report
-    assert not report['intercepted'], f'{command} 不该被拦截：{report}'
     assert report['handler'] == '抽卡', f'{command} 命中的是 {report["handler"]}'
     assert report['big_images'] >= 1, f'{command} 没出图：{report["describe"]}'
 
 
-def test_prefix_with_space_triggers(data_dir, dev_run):
-    """``100 抽卡``（前缀和指令之间带空格）也能触发。"""
-    _set('100')
-    report = _run(dev_run.run_one('100 抽卡', 'prefix-user'))
+@pytest.mark.parametrize('command', ['你好 抽卡', '你好  抽卡', '100 抽卡'])
+def test_prefix_allows_space_after_it(data_dir, dev_run, command):
+    """前缀后面允许多个空格。"""
+    _set('100' if command.startswith('100') else '你好')
+    report = _run(dev_run.run_one(command, 'prefix-user'))
     assert report['handler'] == '抽卡', report
     assert report['big_images'] >= 1, report['describe']
 
 
 def test_prefixed_command_with_args(data_dir, dev_run):
-    """带参数的指令（``100图鉴 SR``）剥掉前缀后参数照旧。"""
-    _set('100')
-    report = _run(dev_run.run_one('100图鉴 SR', 'prefix-user'))
+    """带参数的指令：``你好图鉴 SR`` 剥掉前缀后参数照旧。"""
+    _set('你好')
+    report = _run(dev_run.run_one('你好图鉴 SR', 'prefix-user'))
     assert report['handler'] == '图鉴', report
     assert report['big_images'] >= 1, report['describe']
 
 
-# ---------------------------------------------------------------------------
-# 2. 不带前缀 + require_prefix: true → 只提示，不执行
-# ---------------------------------------------------------------------------
-
-
-@pytest.mark.parametrize('prefix', ['100', '#', '/', '!'])
-def test_missing_prefix_prompts_instead_of_running(data_dir, dev_run, prefix):
-    """不带前缀的指令：回一句「请加指令前缀」，并且不出图（= 没执行）。"""
-    _set(prefix)
-    event, result = _dispatch(dev_run, '抽卡')
-    assert result.get('intercepted'), result
-    assert event.images == [], f'提示时不该执行指令：{_replies(event)}'
-    assert f'请加指令前缀：{prefix}' in _replies(event), _replies(event)
-    assert f'{prefix}抽卡' in _replies(event), _replies(event)
-
-
-def test_missing_prefix_other_command(data_dir, dev_run):
-    """别的指令（``图鉴``）不带前缀同样只提示。"""
-    _set('/')
-    event, result = _dispatch(dev_run, '图鉴')
-    assert result.get('intercepted'), result
-    assert event.images == []
-    assert '请加指令前缀：/' in _replies(event)
-    # run_one 口径也一样：报告里标记成被拦截
-    report = _run(dev_run.run_one('图鉴', 'prefix-user'))
-    assert report['intercepted'] and report['images'] == 0, report
+def test_prefixed_help_shows_prefix(data_dir, dev_run):
+    """``你好帮助`` 能出帮助图，正文里带当前前缀说明。"""
+    _set('你好')
+    report = _run(dev_run.run_one('你好帮助', 'prefix-user'))
+    assert report['handler'] == '帮助', report
+    assert report['big_images'] >= 1, report['describe']
 
 
 # ---------------------------------------------------------------------------
-# 3. 普通聊天 → 完全不管
+# 2. 不带前缀 → 完全不处理（不回复、不执行）
 # ---------------------------------------------------------------------------
 
 
-@pytest.mark.parametrize('text', ['今天天气不错', '大家晚上好', 'me too', '我买了一台电脑'])
-def test_plain_chat_passes_through(data_dir, dev_run, text):
-    """普通聊天不被拦截，也不回前缀提示。"""
-    _set('/')
-    event = dev_run.FakeEvent(text, uid='chat-user')
-    result = _run(dev_run.dispatch(event))
-    assert not result.get('intercepted'), f'「{text}」被误判成指令：{result}'
-    assert '请加指令前缀' not in _replies(event), _replies(event)
+@pytest.mark.parametrize('command', ['抽卡', '/抽卡', '帮助', '/帮助'])
+def test_bare_command_is_silent(data_dir, dev_run, command):
+    """没带配置前缀的指令：既不执行（无图片）也不回复（无文字）。"""
+    _set('你好')
+    event, result = _dispatch(dev_run, command)
+    assert not result.get('intercepted'), result
+    assert event.images == [], f'{command} 不该执行：{event.images}'
+    assert event.replies == [], f'{command} 不该有任何回复：{_replies(event)}'
+
+
+def test_plain_chat_is_untouched(data_dir, dev_run):
+    """普通聊天完全不动它（正文不改写、不回复）。"""
+    _set('你好')
+    event, result = _dispatch(dev_run, '今天天气不错')
+    assert not result.get('intercepted'), result
+    assert event.replies == [], _replies(event)
+    assert event.content == '今天天气不错', event.content
+
+
+def test_bare_command_content_is_masked_not_executed(data_dir, dev_run):
+    """裸指令的正文被"屏蔽"（前面多一个空格），所以老正则的 ^ 锚点失效。"""
+    _set('你好')
+    event, _ = _dispatch(dev_run, '抽卡')
+    assert event.content == ' 抽卡', event.content
 
 
 # ---------------------------------------------------------------------------
-# 4. prefix: '' / require_prefix: false → 带不带都能触发
+# 3. 空前缀 → 等于不需要前缀
 # ---------------------------------------------------------------------------
 
 
-def test_empty_prefix_allows_both(data_dir, dev_run):
-    """``prefix: ''``（＝不需要前缀）：``抽卡`` 与 ``/抽卡`` 都能触发。"""
+def test_empty_prefix_lets_bare_command_work(data_dir, dev_run):
+    """``prefix: ''``：裸 ``抽卡`` 直接触发（老行为）。"""
     _set('')
-    plain = _run(dev_run.run_one('抽卡', 'prefix-user'))
-    assert plain['handler'] == '抽卡' and plain['big_images'] >= 1, plain
-    slashed = _run(dev_run.run_one('/抽卡', 'prefix-user'))
-    assert slashed['handler'] == '抽卡' and slashed['big_images'] >= 1, slashed
-
-
-def test_require_prefix_false_allows_both(data_dir, dev_run):
-    """``require_prefix: false``：带不带前缀都触发，且不提示。"""
-    _set('/', require_value=False)
-    plain = _run(dev_run.run_one('抽卡', 'prefix-user'))
-    assert plain['handler'] == '抽卡', plain
-    assert not plain['intercepted'], plain
+    report = _run(dev_run.run_one('抽卡', 'prefix-user'))
+    assert report['handler'] == '抽卡', report
+    assert report['big_images'] >= 1, report['describe']
+    # 带斜杠的写法也照旧能用（原正则的 ^/? 本来就允许）
     slashed = _run(dev_run.run_one('/抽卡', 'prefix-user'))
     assert slashed['handler'] == '抽卡', slashed
 
 
-def test_prefix_empty_require_true_still_allows(data_dir, dev_run):
-    """``prefix: ''`` 时即使 ``require_prefix: true`` 也等于不需要前缀。"""
-    _set('', require_value=True)
-    report = _run(dev_run.run_one('抽卡', 'prefix-user'))
-    assert report['handler'] == '抽卡', report
-    assert not report['intercepted'], report
-
-
-# ---------------------------------------------------------------------------
-# 5. 拦截器 / 文案 单元级断言
-# ---------------------------------------------------------------------------
-
-
-def test_interceptor_rewrites_content_only(data_dir):
-    """拦截器把 ``100抽卡`` 改写成 ``抽卡``，并返回 False（继续分发）。"""
+def test_empty_prefix_does_not_rewrite_content(data_dir, dev_run):
+    """空前缀时拦截器什么都不改。"""
     from plugins.bcards100.handlers import prefix as prefix_handler
 
-    _set('100')
-    event = _load_dev_run().FakeEvent('100抽卡', uid='unit-user')
+    _set('')
+    event = _load_dev_run().FakeEvent('抽卡', uid='unit-user')
+    assert _run(prefix_handler.command_prefix(event)) is False
+    assert event.content == '抽卡'
+
+
+# ---------------------------------------------------------------------------
+# 4. 前缀之间互不相认
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize('prefix,command,should_work', [
+    ('#', '#抽卡', True),
+    ('#', '100抽卡', False),
+    ('100', '100抽卡', True),
+    ('100', '#抽卡', False),
+    ('你好', '抽卡', False),
+    ('抽卡', '你好抽卡', False),
+])
+def test_prefixes_do_not_cross(data_dir, dev_run, prefix, command, should_work):
+    """只认当前配置的那一个前缀。"""
+    _set(prefix)
+    event, _ = _dispatch(dev_run, command)
+    if should_work:
+        assert event.images, f'{command} 应该触发（prefix={prefix!r}）'
+    else:
+        assert not event.images and not event.replies, \
+            f'{command} 不该触发（prefix={prefix!r}）：{_replies(event)}'
+
+
+# ---------------------------------------------------------------------------
+# 5. 拦截器 / 文案 / 配置 单元级断言
+# ---------------------------------------------------------------------------
+
+
+def test_interceptor_strips_prefix(data_dir):
+    """拦截器把 ``你好抽卡`` 改写成 ``抽卡``，并且总是返回 False（继续分发）。"""
+    from plugins.bcards100.handlers import prefix as prefix_handler
+
+    _set('你好')
+    event = _load_dev_run().FakeEvent('你好抽卡', uid='unit-user')
     assert _run(prefix_handler.command_prefix(event)) is False
     assert event.content == '抽卡', event.content
-    assert event.replies == []            # 带前缀时不该多回一句提示
+    assert event.replies == []                     # 不再有任何"请加前缀"提示
 
 
-def test_interceptor_prompts_and_blocks(data_dir):
-    """缺前缀时拦截器返回 True（终止分发）并回提示。"""
+def test_interceptor_leaves_non_command_alone(data_dir):
+    """不是本插件指令的消息，正文一个字节都不改。"""
     from plugins.bcards100.handlers import prefix as prefix_handler
 
-    _set('100')
-    event = _load_dev_run().FakeEvent('抽卡', uid='unit-user')
-    assert _run(prefix_handler.command_prefix(event)) is True
-    assert '请加指令前缀：100' in _replies(event), _replies(event)
-    assert event.content == '抽卡'         # 提示时不改写正文（不执行指令）
+    _set('你好')
+    for text in ('今天天气不错', '我买了一台电脑', '大家晚上好', '抽卡吧', '#抽卡'):
+        event = _load_dev_run().FakeEvent(text, uid='unit-user')
+        assert _run(prefix_handler.command_prefix(event)) is False
+        assert event.content == text, (text, event.content)
 
 
 def test_interceptor_skips_button_callback(data_dir):
     """按钮回调的 data（``bc:draw``）不参与前缀处理。"""
     from plugins.bcards100.handlers import prefix as prefix_handler
 
-    _set('100')
+    _set('你好')
     event = _load_dev_run().FakeEvent('bc:draw', uid='unit-user',
                                       event_type='INTERACTION_CREATE')
     assert _run(prefix_handler.command_prefix(event)) is False
     assert event.content == 'bc:draw'
-    assert event.replies == []
 
 
-@pytest.mark.parametrize('text', ['抽卡', '抽卡吧', ' 抽卡 ', '图鉴 SR', '我的拍卖', '/抽卡',
-                                  'draw', '帮助！', '开包'])
-def test_looks_like_command_true(data_dir, text):
-    """这些"去掉前缀后就是本插件指令"的文字应被认出来。"""
+@pytest.mark.parametrize('text', ['抽卡', '/抽卡', '抽卡 ', '查卡 001', '我的拍卖', 'draw', '?'])
+def test_is_bare_command_true(data_dir, text):
+    """这些是"本插件的指令词"（不带前缀）。"""
     from plugins.bcards100.handlers import prefix as prefix_handler
 
-    assert prefix_handler.looks_like_command(text), text
+    assert prefix_handler.is_bare_command(text), text
 
 
-@pytest.mark.parametrize('text', ['今天天气不错', 'me too', '我买了一台电脑', '你好呀', ''])
-def test_looks_like_command_false(data_dir, text):
-    """普通聊天（含英文短词误报）不应被认成指令。"""
+@pytest.mark.parametrize('text', ['今天天气不错', '抽卡吧', '我买了一台电脑', '', '   ', '100抽卡'])
+def test_is_bare_command_false(data_dir, text):
+    """这些不是本插件的指令词（不该被屏蔽）。"""
     from plugins.bcards100.handlers import prefix as prefix_handler
 
-    assert not prefix_handler.looks_like_command(text), text
+    assert not prefix_handler.is_bare_command(text), text
 
 
-def test_help_shows_current_prefix(data_dir):
-    """帮助正文里带「本插件指令前缀：…」，示例也跟着前缀走。"""
+def test_is_bare_command_keeps_single_punctuation(data_dir):
+    """``?`` 本身就是 /帮助 的别名（同时又像句末标点），必须仍被认出来。"""
+    from plugins.bcards100.handlers import prefix as prefix_handler
+
+    for text in ('?', '帮助？', '帮助。', '抽卡！'):
+        assert prefix_handler.is_bare_command(text), text
+    # 全角问号不是指令（原正则只认半角 ?），不该被屏蔽
+    assert not prefix_handler.is_bare_command('？')
+
+
+def test_command_words_match_real_handlers(data_dir, dev_run):
+    """词表不能和真实 handler 漂移：每个词都得能被某个 ``@handler`` 正则命中。"""
+    from core.plugin import decorators
+
+    from plugins.bcards100.handlers import prefix as prefix_handler
+
+    patterns = [entry['compiled'] for entry in decorators._pending_handlers
+                if 'bcards100' in getattr(entry['func'], '__module__', '')]
+    assert patterns, '没有取到本插件的 handler 正则'
+    stale = [word for word in prefix_handler.COMMAND_WORDS
+             if not any(pattern.search(word) for pattern in patterns)]
+    assert not stale, f'这些词已经不对应任何指令了，请更新 COMMAND_WORDS：{stale}'
+
+
+def test_help_mentions_current_prefix(data_dir):
+    """帮助正文里写「当前指令前缀：你好，例如 你好抽卡」，示例也跟着前缀走。"""
     from plugins.bcards100.handlers import texts
 
-    lines = texts.help_lines('100')
-    assert any('本插件指令前缀：100' in line for line in lines), lines
-    assert any(line.startswith('100抽卡') for line in lines), lines
-    assert any('100奖杯 100等级' in line for line in lines), lines
+    lines = texts.help_lines('你好')
+    assert any('当前指令前缀：你好，例如 你好抽卡' in line for line in lines), lines
+    assert any(line.startswith('你好抽卡') for line in lines), lines
+    assert any('你好奖杯 你好等级' in line for line in lines), lines
     # 分隔用的 "/"（两边都是空格）不该被当成指令前缀改写
     assert any('免费基础包 / 黄金包' in line for line in lines), lines
+    # 不该再出现任何"请加前缀"式的被动提示
+    assert not any('请加指令前缀' in line for line in lines), lines
 
     plain = texts.help_lines('')
-    assert any('本插件指令前缀：（无，直接发指令）' in line for line in plain), plain
+    assert any('当前指令前缀：无' in line for line in plain), plain
     assert any(line.startswith('抽卡 ') for line in plain), plain
 
 
-def test_config_defaults_and_comments(data_dir):
-    """默认配置与中文注释都在（改配置的人能看到说明）。"""
+def test_config_only_has_prefix(data_dir):
+    """配置里只剩 ``command.prefix``（``require_prefix`` 已废弃，避免混淆）。"""
     from plugins.bcards100 import runtime
 
-    assert runtime.DEFAULT_CONFIG['command'] == {'prefix': '/', 'require_prefix': True}
+    assert runtime.DEFAULT_CONFIG['command'] == {'prefix': '/'}
+    assert 'require_prefix' not in runtime.DEFAULT_CONFIG['command']
     comments = runtime.CONFIG_COMMENTS['command']
-    assert 'prefix' in comments and 'require_prefix' in comments
+    assert 'prefix' in comments and 'require_prefix' not in comments
     assert runtime.config_get('command.prefix') == '/'
+    # 文案里也不该再有"请加前缀"这类被动提示
+    from plugins.bcards100.handlers import texts
+
+    assert not hasattr(texts, 'PREFIX_REQUIRED')

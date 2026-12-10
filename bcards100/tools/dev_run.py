@@ -308,8 +308,27 @@ def describe(event: FakeEvent) -> str:
     return f'图片 {len(event.images)} 张（{images}）｜按钮 {buttons} 个｜文字：{text}'
 
 
-async def run_one(command: str, uid: str, *, interaction: bool = False) -> dict:
-    """跑一条指令（或按钮数据），返回结果字典。"""
+def _bare_command(command: str) -> str:
+    """去掉配置里的指令前缀和前导 ``/``，得到"光秃秃的指令词"。"""
+    text = str(command or '').strip()
+    try:
+        from plugins.bcards100 import runtime
+
+        current = str(runtime.config_get('command.prefix', '/') or '')
+    except Exception:
+        current = ''
+    if current and text.startswith(current):
+        text = text[len(current):].lstrip()
+    return text.lstrip('/')
+
+
+async def run_one(command: str, uid: str, *, interaction: bool = False,
+                  expect_silent: bool = False) -> dict:
+    """跑一条指令（或按钮数据），返回结果字典。
+
+    ``expect_silent=True`` 表示"这条消息应当完全没有反应"（例如没带指令前缀的
+    裸指令）：判定标准变成"无图片 + 无文字回复"。
+    """
     event_type = 'INTERACTION_CREATE' if interaction else 'GROUP_AT_MESSAGE_CREATE'
     event = FakeEvent(command, uid=uid, event_type=event_type)
     result = await dispatch(event)
@@ -317,7 +336,8 @@ async def run_one(command: str, uid: str, *, interaction: bool = False) -> dict:
     paths = save_images(event, label)
     big = [payload for payload in event.images if len(payload) > MIN_IMAGE_BYTES]
     text_replies = [item for item in event.replies if (item.get('content') or '').strip()]
-    requires_image = any(command.startswith(prefix) for prefix in IMAGE_REQUIRED)
+    bare = _bare_command(command)
+    requires_image = any(bare.startswith(entry.lstrip('/')) for entry in IMAGE_REQUIRED)
     report = {
         'command': command,
         'uid': uid,
@@ -335,8 +355,13 @@ async def run_one(command: str, uid: str, *, interaction: bool = False) -> dict:
         'describe': describe(event),
         'text_replies': len(text_replies),
         'requires_image': requires_image,
-        # 验收口径：需要出图的指令必须有大图；纯文字指令（导出/导入/切换卡包）有明确回复即可
-        'passed': bool(big) if requires_image else (bool(big) or bool(text_replies)),
+        'expect_silent': expect_silent,
+        # 验收口径：要静默的必须啥都没有；需要出图的必须有大图；纯文字指令有明确回复即可
+        'passed': (
+            not event.images and not text_replies if expect_silent
+            else bool(big) if requires_image
+            else (bool(big) or bool(text_replies))
+        ),
     }
     if interaction and event.callback_code is None:
         report['passed'] = False
@@ -361,22 +386,28 @@ async def main_async(args) -> int:
         api_module.forget_modules()
         importlib.reload(store_module)
 
-    targets: list[tuple[str, bool]] = []
+    targets: list[tuple[str, bool, bool]] = []
     for command in args.cmd or []:
-        targets.append((command, False))
+        targets.append((command, False, False))
+    for command in getattr(args, 'silent', None) or []:
+        targets.append((command, False, True))
     for data in args.btn or []:
-        targets.append((data, True))
+        targets.append((data, True, False))
     if args.all or not targets:
-        targets = [(command, False) for command in DEFAULT_COMMANDS]
+        targets = [(command, False, False) for command in DEFAULT_COMMANDS]
 
     print(f'插件目录：{PLUGIN_DIR}')
     print(f'图片输出：{out_dir()}')
     print(f'用户：{args.uid}　目标：{len(targets)} 条\n')
 
     failures = 0
-    for command, interaction in targets:
-        report = await run_one(command, args.uid, interaction=interaction)
-        status = '✅ 通过' if report['passed'] else '❌ 未通过'
+    for command, interaction, expect_silent in targets:
+        report = await run_one(command, args.uid, interaction=interaction,
+                              expect_silent=expect_silent)
+        if expect_silent:
+            status = '✅ 静默' if report['passed'] else '❌ 有反应（本该静默）'
+        else:
+            status = '✅ 通过' if report['passed'] else '❌ 未通过'
         if not report['passed']:
             failures += 1
         print(f'[{status}] {command}  →  {report["handler"] or report.get("reason") or "?"}'
@@ -388,8 +419,8 @@ async def main_async(args) -> int:
             print(f'          → {path}')
         if report['images'] and not report['big_images']:
             print(f'          ⚠️ 图片都没超过 {MIN_IMAGE_BYTES // 1024}KB，可能是降级空图')
-        if report['intercepted']:
-            print('          （拦截器终止了分发：例如缺指令前缀时只回提示、不执行指令）')
+        if report['expect_silent']:
+            print('          （预期静默：不带指令前缀的消息既不回复也不执行）')
         elif not report['images'] and not report['requires_image']:
             print('          （纯文字指令，不要求出图）')
         print()
@@ -403,6 +434,9 @@ def main(argv=None) -> int:
         description='1000亿分之一：无 QQ 环境自测（假 event 跑指令，图片写到 data/dev_out/）')
     parser.add_argument('--cmd', action='append', metavar='指令',
                         help='要执行的指令，可重复，例如 --cmd "/抽卡"')
+    parser.add_argument('--silent', action='append', metavar='指令',
+                        help='应当完全静默的指令（不出图、不回复），可重复，'
+                             '例如 --silent "抽卡"（没带指令前缀的裸指令）')
     parser.add_argument('--btn', action='append', metavar='按钮数据',
                         help='模拟按钮回调，例如 --btn "bc:draw"')
     parser.add_argument('--uid', default='dev-user', help='存档用户 ID（默认 dev-user）')
