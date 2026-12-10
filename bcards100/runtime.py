@@ -22,11 +22,6 @@ DEFAULT_DATA_DIR = os.path.join(PLUGIN_DIR, 'data')
 #: 嵌套缺失键由 :func:`config` 在内存里补齐，不会改写用户已有的值）
 DEFAULT_CONFIG = {
     'enabled': True,
-    # 指令前缀：所有指令统一加同一个前缀，由 handlers/prefix.py 的拦截器剥离
-    'command': {
-        # '/'、'#'、'100'、'bot'、'你好' 等任意字符串；空字符串 '' ＝ 不需要前缀
-        'prefix': '/',
-    },
     'render': {
         'card_width': 760,
         'share_width': 600,
@@ -97,13 +92,6 @@ DEFAULT_CONFIG = {
 #: ``config.yaml`` 的中文字段注释（写盘时使用，框架的 save_config 支持嵌套写法）
 CONFIG_COMMENTS = {
     'enabled': '插件总开关；false 时所有指令只回复维护提示',
-    'command': {
-        '__desc__': '指令前缀（所有指令统一加同一个前缀，由 handlers/prefix.py 拦截器剥离）',
-        'prefix': (
-            "指令前缀：任意字符串，例如 '/'、'#'、'100'、'bot'、'你好'（中文也行）；"
-            '只有带前缀的指令才会触发，不带前缀的一律不处理；空字符串表示不需要前缀'
-        ),
-    },
     'render': {
         '__desc__': '渲染设置',
         'card_width': '卡面渲染宽度（像素），建议 640 / 760 / 900 / 1080',

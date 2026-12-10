@@ -194,8 +194,7 @@ def _dedupe_pending():
         ('_pending_handlers', lambda it: (it['name'], it['pattern'])),
         ('_pending_on_load', lambda it: id(it[0])),
         ('_pending_on_unload', lambda it: id(it[0])),
-        # 注意：拦截器条目是 dict（decorators.interceptor 注册的），不是 (func, is_coro) 元组
-        ('_pending_interceptors', lambda it: (getattr(it['func'], '__name__', ''),)),
+        ('_pending_interceptors', lambda it: (getattr(it[0], '__name__', ''),)),
     ):
         items = getattr(_d, attr, None)
         if not items:

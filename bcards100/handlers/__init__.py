@@ -7,7 +7,6 @@
 from __future__ import annotations
 
 from . import buttons, texts  # noqa: F401  （文案与键盘，先导入便于其它模块使用）
-from . import prefix  # noqa: F401  （指令前缀拦截器：剥离/提示统一前缀，不注册 handler）
 from . import commands  # noqa: F401  （指令，顺带定义共用动作函数）
 from . import shop  # noqa: F401  （金币商店：/商店 /买 + bc:shop / bc:buy）
 from . import auction  # noqa: F401  （拍卖行：/拍卖 /出价 /拍卖行 + 后台结算任务）
@@ -22,7 +21,6 @@ from .web import unregister as unregister_web  # noqa: F401
 __all__ = [
     'buttons',
     'texts',
-    'prefix',
     'commands',
     'shop',
     'auction',
