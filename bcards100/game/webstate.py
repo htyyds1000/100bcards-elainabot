@@ -20,7 +20,12 @@ revision 存在存档库自己的 ``meta`` 表里（键 = ``web_revision:<openid
 对外 API::
 
     get_state(openid) -> {'save': dict, 'revision': int}
+    put_authority(openid, save, revision, lease=None) -> dict
+        **网页 ``POST /state`` 的唯一入口**（S3 服务端权威合并，见 :mod:`game.authority`）：
+        派生字段一律以服务端为准，客户端只能改装饰项；带租约时按回放结果结算抽卡。
     put_state(openid, save, revision) -> (ok, 冲突时的最新存档 or None)
+        旧的"校验 + 钳制"写回。**保留给测试 / 降级路径**：HTTP 入口已改走
+        :func:`put_authority`，所以它不再是任何客户端能直接触达的写入口。
 """
 
 from __future__ import annotations
@@ -233,6 +238,161 @@ def put_state(openid, save, revision) -> tuple[bool, dict | None]:
         _write_revision(key, current + 1)
         _snapshot_baseline(key, corrected)
         return True, None
+
+
+# ---------------------------------------------------------------------------
+# S3：服务端权威写回（``POST /state`` 的唯一入口）
+#
+# 与 :func:`put_state` 的分工：
+#   * :func:`put_authority` —— 线上入口。派生字段（卡/包/等级/奖池/市场/奖杯…）
+#     **一律取服务端**，客户端只能改装饰项；抽卡必须带租约，服务端按 seed 回放结算。
+#   * :func:`put_state` —— 旧的"校验 + 钳制"路径，只留给测试与降级（没有 HTTP 入口
+#     能直接触达它，所以它不再是一条作弊通道）。
+# ---------------------------------------------------------------------------
+
+
+def require_lease_for_draw() -> bool:
+    """``security.require_lease_for_draw``：抽卡不带租约是否直接不认（默认 **true**）。"""
+    try:
+        return bool(runtime.config_get('security.require_lease_for_draw', True))
+    except Exception:
+        return True
+
+
+def strict_mode() -> bool:
+    """``security.strict``：true 时连"有界接受"也会被拒绝（只留权威存档）。"""
+    try:
+        return bool(runtime.config_get('security.strict', False))
+    except Exception:
+        return False
+
+
+def _keep_server_keys(corrected: dict, authoritative: dict) -> dict:
+    """兜底：有界接受的存档里**绝不能缺少服务端已有的卡**（宁可多留也不能删）。
+
+    卡片顺序保持客户端给的那份（原版"最近 99 张"的名字去重依赖顺序），
+    服务端独有的卡按原顺序补在末尾。
+    """
+    try:
+        from . import authority
+        server_keys = authority._keys_of(authoritative)
+    except Exception:      # pragma: no cover - authority 缺失时退化处理
+        server_keys = [key for key in (authoritative.get('keys') or [])
+                       if isinstance(key, str)]
+    current = corrected.get('keys')
+    if not isinstance(current, list):
+        corrected['keys'] = list(server_keys)
+        return corrected
+    present = {key for key in current if isinstance(key, str)}
+    missing = [key for key in server_keys if key not in present]
+    if missing:
+        corrected['keys'] = list(current) + missing
+    return corrected
+
+
+def _legacy_merge(key: str, incoming: dict, authoritative: dict) -> dict | None:
+    """有界接受（S2 的"校验 + 钳制"）：判不了的时候用它兜底，绝不删玩家的合法卡。
+
+    返回修正后的存档；``security.strict=true`` 且校验不过时返回 ``None``（调用方拒绝）。
+    """
+    normalized = _normalize(incoming)
+    if not isinstance(normalized, dict):
+        normalized = {}
+    outcome = _validate(key, normalized, authoritative)
+    if not outcome.get('ok'):
+        return None
+    corrected = outcome.get('save')
+    if not isinstance(corrected, dict):
+        corrected = normalized
+    corrected = _clamp(key, corrected, authoritative)
+    if not isinstance(corrected, dict):        # pragma: no cover - _clamp 已保证 dict
+        corrected = normalized
+    return _keep_server_keys(corrected, authoritative)
+
+
+def put_authority(openid, save, revision, lease=None) -> dict:
+    """服务端权威写回：返回 ``{'ok', 'save', 'revision', 'mode', 'reason', ...}``。
+
+    流程（全部在同一个用户锁里，避免和机器人的写入打架）::
+
+        1. 乐观锁：revision 对不上 → ok=False / reason='conflict' + 最新存档；
+        2. 服务端权威合并：:func:`game.authority.plan_upload`
+           （带租约 → 按 seed 回放开包；不带租约 → 派生字段取服务端原值）；
+        3. 判不了的包（前世 / 同名 / 反推不出包）→ 退回"校验 + 钳制"的有界接受，
+           绝不因为"服务端不会算"就删掉玩家真抽到的卡；
+        4. 落库 + ``revision + 1`` + 写账本基线，把**服务端最终存档**回给调用方
+           （前端拿它覆盖 localStorage，客户端从此只是显示缓存）。
+    """
+    key = _uid(openid)
+    try:
+        want = int(revision)
+    except (TypeError, ValueError):
+        raise ValueError('revision 必须是整数')
+    from . import authority
+    with store.with_lock(key):
+        current = _read_revision(key)
+        authoritative = store.get_save(key)
+        if want != current:
+            # 乐观锁：客户端拿着旧存档来的，回服务端最新一份（HTTP 层转 409）
+            return {'ok': False, 'reason': 'conflict', 'save': authoritative,
+                    'revision': current, 'mode': 'conflict', 'ignored': [],
+                    'cosmetic': {'applied': [], 'dropped': []}}
+        incoming = save if isinstance(save, dict) else {}
+        try:
+            plan = authority.plan_upload(key, incoming, authoritative, lease=lease)
+        except Exception as error:      # 合并自己坏了：服务端那份永远是安全的
+            runtime.log.warning(f'权威合并失败，按服务端原样处理（{key}）：{error}')
+            plan = {'save': authoritative, 'mode': 'bare', 'reason': 'error',
+                    'pack': '', 'cards': [], 'gained': [], 'ignored': [],
+                    'cosmetic': {'applied': [], 'dropped': []}, 'needs_legacy': False}
+        merged = plan.get('save')
+        if not isinstance(merged, dict):
+            merged = authoritative
+        mode = str(plan.get('mode') or 'bare')
+        gained = [str(item) for item in (plan.get('gained') or [])]
+        require_lease = require_lease_for_draw()
+        # ---- 判不了的包：有界接受（宁可放过，也不删玩家的卡）----
+        if plan.get('needs_legacy') and lease:
+            authority.audit_fallback(key, str(plan.get('reason') or 'no_pack'),
+                                     pack=str(plan.get('pack') or ''), gained=gained)
+            legacy = _legacy_merge(key, incoming, authoritative)
+            if legacy is None:          # strict 模式：只留权威存档
+                runtime.log.warning(f'判不了的开包在 strict 模式被拒绝（{key}）')
+                return {'ok': False, 'reason': 'unverifiable',
+                        'save': authoritative, 'revision': current, 'mode': 'strict',
+                        'ignored': gained,
+                        'cosmetic': plan.get('cosmetic') or {}}
+            merged, mode = legacy, 'legacy'
+        elif not require_lease:
+            # 调试口径（security.require_lease_for_draw=false）：退回有界接受，
+            # 只记日志、不硬性丢弃 —— 上线观察期 / 应急回滚用。
+            legacy = _legacy_merge(key, incoming, authoritative)
+            if legacy is not None:
+                merged, mode = legacy, 'legacy-debug'
+            if gained:
+                authority.audit('draw_without_lease', key,
+                                detail=(f'require_lease_for_draw=false，有界接受 {len(gained)} 张卡'),
+                                count=len(gained), action='accepted-bounded')
+        elif gained:
+            # 默认口径：没有租约就说"抽到了卡" = 改本地数据，一律不认 + 审计
+            authority.audit_draw_without_lease(key, gained, revision=want)
+        # ---- 落库 ----
+        final = _normalize(merged)
+        if not isinstance(final, dict):     # pragma: no cover
+            final = merged
+        final['updatedAt'] = _now_ms()      # 落库时间以服务端为准
+        saved = store.put_save(key, final)
+        _write_revision(key, current + 1)
+        _snapshot_baseline(key, saved)
+        kept = set(authority._keys_of(saved)) if hasattr(authority, '_keys_of') else set()
+        ignored = [card for card in gained if card not in kept]
+        cosmetic = plan.get('cosmetic') if isinstance(plan.get('cosmetic'), dict) else {}
+        if cosmetic.get('applied') or cosmetic.get('dropped'):
+            runtime.log.info(f'存档 cosmetic 合并（{key}）：{authority.cosmetic_text(cosmetic)}')
+        return {'ok': True, 'reason': None, 'save': saved, 'revision': current + 1,
+                'mode': mode, 'lease_reason': plan.get('reason') or 'ok',
+                'pack': plan.get('pack') or '', 'cards': plan.get('cards') or [],
+                'ignored': ignored, 'cosmetic': cosmetic}
 
 
 def peek_revision(openid) -> int:

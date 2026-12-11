@@ -56,8 +56,14 @@ DEFAULT_CONFIG = {
         # 抽卡随机数租约的有效期（秒）：网页领到 seed 后应在这段时间内开包并上传存档
         'lease_ttl': 300,
         # 严格模式：true 时"无法判定"的写回（租约无法回放、无租约但存档异常增长）直接拒绝；
-        # false（S1 上线初期默认）只写 suspicious / cheat_rejected 日志并放行，便于先观察
+        # false（默认）只写 suspicious / cheat_rejected 日志并放行，便于先观察。
+        # 注意：默认口径的强制来自下面的 require_lease_for_draw，不依赖这一项。
         'strict': False,
+        # 抽卡必须带租约（S3 起默认 **true**）：网页上传存档时，如果客户端声称
+        # "多抽到了卡"却没有有效租约，服务端**一律不认**这批卡（以服务端存档为准），
+        # 并记一条 draw_without_lease 审计。改成 false = 调试口径：退回"校验 + 钳制"
+        # 的有界接受（只记日志不丢弃），用于上线观察期或应急回滚。
+        'require_lease_for_draw': True,
         # 无租约写回时：卡包总数净增超过这个值就记一条 suspicious（0 = 任何净增都记）
         'suspicious_packs': 0,
         # 无租约写回时：收藏净增超过这个值就记一条 suspicious（0 = 任何净增都记）
@@ -139,6 +145,11 @@ CONFIG_COMMENTS = {
         'strict': (
             '严格模式：true 时任何"无法解释的存档增量"（多出来的卡/包/等级/宝箱…）'
             '直接拒绝写库并回权威存档；false（默认）只按服务端重算的值修正并记审计日志'
+        ),
+        'require_lease_for_draw': (
+            '抽卡必须带租约（默认 true）：网页上传存档时若客户端声称抽到了卡却没有有效'
+            '租约，服务端一律不认这批卡（以服务端存档为准）并记 draw_without_lease；'
+            '设成 false 是调试口径 —— 退回"校验 + 钳制"的有界接受，只记日志不丢弃'
         ),
         'suspicious_packs': '无租约写回时，卡包总数净增超过这个值就记一条 suspicious 日志（0 = 任何净增都记）',
         'suspicious_keys': '无租约写回时，收藏净增超过这个值就记一条 suspicious 日志（0 = 任何净增都记）',

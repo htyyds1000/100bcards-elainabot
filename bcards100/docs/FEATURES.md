@@ -95,6 +95,31 @@
 | 拍卖中的卡 | 原版没有拍卖行 | **拒绝分享**（`reason='auctioning'`）：卡已经交给拍卖行，不能同时又送人 |
 | 有效期 | 码里只有卡的身份信息，不含时间戳 | **礼物码 30 天内有效**（约定口径；服务端不记过期也不回收，超期的码对方仍可能领成功，所以别把码长期挂在公开群里） |
 
+### 3.1 网页端（原版页面里的「分享」按钮）也是转移
+
+网页是原版页面 + 内联 `bridge.js` 合成的（`tools/build_site.py`），原版那个
+`shareButton` 的 click 原本**只出码出图、不改存档**。现在由构建期 PATCHES
+（哨兵 `// bcards-share-transfer`）在分享动作所在的作用域里注入一个
+`removeCardAfterShare(key)`，并在「码/图片已经交给用户之后」调用它：
+
+* 删 `save.keys` 里的这个 `id:age`，连带清 `cardWishes` / `nameOverrides` /
+  `pastLives`（同一卡键）与 `favorites` 数组里的同一卡键；
+* 接着调原版 `storeSave()` 写档 → `bridge.js` 拦截这次 `localStorage.setItem`，
+  防抖 500ms 后 `POST /state` 把整份存档传上去（服务端只钳制 `packs`、**不碰 `keys`**，
+  所以网页上删掉的卡能真的同步走）；
+* 然后 `showBinder()`（原版 = `renderBinder()` + `show('binder')`）：这张卡正在被查看时
+  直接回图鉴并刷新，`viewed` 一并清空。
+
+没有确认弹窗（原版没有这个流程，加了会打乱分享的动画节奏），改成**分享即移出 + 明确提示**：
+对话框底部与分享按钮的 `title` 都写着「⚠️ 分享后这张卡会从你的图鉴移出，对方领取后归他所有」，
+而礼物码/分享图就在同一张对话框里（先保存图片或复制代码再关）。
+
+> 网页端**不做拍卖校验**（网页拿不到拍卖状态），这条只在服务端 `game/api.py` 那一侧。
+> 原版「只能分享自己打开卡包获得的卡片」（`save.gifted`）的限制原样保留。
+> 唯一的分享入口就是这个 `shareButton`（`giftSeal.encode` 的另一处调用在 `redeemGift`，
+> 那是领取方校验，不产生转移），所以只挂了这一处。
+
+
 一致性（`game/api.share_card`）：
 
 * 生成礼物码与移除分享者的卡在**同一个** `store.with_lock(sender)` 里完成，
@@ -220,6 +245,13 @@ python3 plugins/bcards100/tools/dev_run.py --uid dev-share --data-dir /tmp/devru
   --cmd "/抽卡"          # 先记下抽到的编号
 python3 plugins/bcards100/tools/dev_run.py --uid dev-share --data-dir /tmp/devrun_share \
   --cmd "/分享 <编号>" --cmd "/图鉴"    # 回复里有"已从图鉴移出"，图鉴数量 -1
+
+# 手动验网页端（分享按钮也是转移）
+cd plugins/bcards100 && python3 tools/build_site.py /home/dsh/100cards/original_100bcards/original/index.html
+grep -c 'bcards-share-transfer' assets/web/index.html   # ≥1：注入的哨兵
+grep -c '会从你的图鉴移出' assets/web/index.html        # ≥1：明确提示文案
+# 浏览器里：图鉴 → 点开一张卡 → 分享 → 记下礼物码 → 关掉对话框
+#   期望：回到图鉴、这张卡消失、图鉴计数 -1；刷新页面后仍然消失（= 已同步到服务端）
 ```
 
 ## 7. 已知遗留（都不在本轮可改的文件里）
@@ -276,14 +308,33 @@ python3 plugins/bcards100/tools/dev_run.py --uid dev-share --data-dir /tmp/devru
   ① 三个 id 必须 0 次、且不允许残留 `byId('…').xxx` 裸解引用；② 被删函数
   （`REMOVED_SYMBOLS`）不允许还有任何引用。另外每段内联 `<script>` 都过一遍
   `node --check`（没装 node 时只警告）。
+* 免费基础包用 `baseAt` 落在哪个本地日期来判定"今天领过没有"（同后端
+  `base_claimed_today` / `base_left`）；Web 端已经没有领取入口，`baseLeft()` 目前是留档用的。
 * 市场口径按**本地时区零点**算（`localMidnight` / `nextMidnight` 用 `setHours(0,0,0,0)`
   与 `setDate(+1)`，不能用 `now - now % 86400000`，那是 UTC 零点）；货架 slot 键改成
   `'daily#YYYY-MM-DD'`，与后端 `game/market.slot_key()` 完全一致，否则网页和后端会
-  各换各的货、互相把对方刚摇出来的报价冲掉；免费基础包用 `baseAt` 落在哪个本地日期
-  来判定"今天领过没有"（同后端 `base_claimed_today` / `base_left`）。
-* 市场入口删掉后市场页不再可达（商店走 `shop.html`，由 bridge 自绘导航的第 4 个入口进），
-  但市场代码仍在页面里：`updateMarketDot()` 保留 `marketState()`（跨天时换货 + `storeSave`），
-  `showMarket()` 保留但不再绑定按钮。
+  各换各的货、互相把对方刚摇出来的报价冲掉。
+
+### 8.1 市场：整个视图 + 领取逻辑一起删（后端 clamp 上线后必须这么干）
+
+后端 `game/clamp.py` 会把"卡包增量超过服务端记账"的部分直接削掉。网页端的市场领取
+（`claimGoldPack()`、`[data-base]`、`[data-claim]`）是**纯客户端**改 localStorage 再整份上传，
+服务端账本里没有这笔发放 → 玩家在网页上领到的包会被静默删掉（等于白领）。所以整块拿掉：
+
+| | 处理方式 |
+| --- | --- |
+| `<section id="marketView">…</section>` | 按 id 配对标签**整段删除**（含 marketFree / marketBar / marketGrid），页面里连"市场"这一屏都没有 |
+| `claimGoldPack` / `tickMarket` / `renderBaseOffer` / `renderMarket` / `showMarket` | **保留函数名、函数体换成空桩**（不是删函数：残留调用变成 no-op，绝不会变 ReferenceError 白屏）。桩里都写了为什么 |
+| `[data-claim]` / `[data-base]` / `[data-free]` 的点击领取分支 | 整条 `byId('marketView').addEventListener('click', …)` 删掉（视图没了，这行在启动时就是 `null.addEventListener` → 白屏） |
+| `views={…,market:byId('marketView'),…}` | 去掉 market 键（否则每次 `show()` 切屏都对着 null 写 `.hidden`） |
+| `tabIds` / `renderDock` / `.home-entries` 列数 | 去掉市场格子，导航固定 3 列 |
+| `let marketTimer=0` | 唯一读写点在 `showMarket()` 里，一并删掉 |
+| `save.market` 字段 | **保留读写**：`marketState()` 照旧维护 slot/offers/claimed 并 `storeSave()`（后端还要用它），只是没人能领了 |
+| `#marketView …` / `#baseOffer{…}` 等 CSS 规则 | 保留（选择器匹配不到任何节点，无害；删了反而可能误伤共用的 `.offer` / `.claim` 样式） |
+
+`_neutralize_market()` 圈定函数的方式：从行首的 `function NAME(` 到其后第一个行首 `}`，
+再用三道校验证明没圈错（片段里只能有 1 个顶层 `function`、必须以 `\n}` 结尾、必须含原函数体
+独有的指纹片段），最后整页每段 `<script>` 过 `node --check`。圈错就让构建立刻失败。
 
 验收（必须逐条通过）：
 
@@ -296,4 +347,9 @@ grep -c '每天 00:00' assets/web/index.html                                 # �
 grep -c 'bcards:inline-bridge' assets/web/index.html                       # 期望 1
 grep -c 'bcards-dock' assets/web/index.html                                # 期望 ≥1
 grep -c 'shop.html' assets/web/index.html                                  # 期望 ≥1
+# 市场视图与领取路径（本轮新增）
+grep -c 'id="marketView"' assets/web/index.html                            # 期望 0
+grep -c 'claimGoldPack' assets/web/index.html                              # 期望 1（只剩安全化空桩）
+grep -c 'data-claim' assets/web/index.html                                 # 期望 0
+grep -c 'data-base\|data-free' assets/web/index.html                        # 期望 0
 ```

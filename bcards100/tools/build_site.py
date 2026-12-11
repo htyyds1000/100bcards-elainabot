@@ -3,7 +3,7 @@
 用法：
     python3 tools/build_site.py /path/to/original/index.html [--out assets/web/index.html]
 
-做的事（四段，全部幂等，重复跑结果一致）：
+做的事（五段，全部幂等，重复跑结果一致）：
 
 1. **构建期真删三个原版入口元素**（``#aboutButton`` / ``#dataButton`` /
    ``#marketButton``）：用 :func:`_remove_element` 按 ``id="…"`` 定位起始标签、
@@ -15,10 +15,23 @@
    这些引用点逐条都是**可安全移除**的死代码（只服务那三个按钮的绘制/绑定），
    所以直接删语句，而不是塞 ``||{addEventListener(){}}`` 之类的空桩——
    桩里仍然要写 id 字面量，而验收要求成品页面里 **这三个 id 出现 0 次**。
-3. **把网页端市场改成「每天 00:00 刷新」**（与后端 ``game/market.py`` 一致：
+3. **整个市场视图 ``<section id="marketView">`` 一并删掉**，市场相关的 UI / 领取函数
+   （``claimGoldPack`` / ``tickMarket`` / ``renderBaseOffer`` / ``renderMarket`` /
+   ``showMarket``）与 ``[data-claim] / [data-base] / [data-free]`` 的点击领取分支
+   **安全化**（保留函数名、函数体换成空桩；点击回调整条删掉）。
+   原因：这些领取是**纯客户端**改 localStorage 再整份上传，后端 ``game/clamp.py``
+   的记账钳制会把"服务端账本里没有的发放"直接削掉——玩家在网页上领到的包会被静默
+   删掉，等于白领。``save['market']`` 字段本身仍由 ``marketState()`` 正常读写（后端还用）。
+4. **把网页端市场节奏改成「每天 00:00 刷新」**（与后端 ``game/market.py`` 一致：
    按**本地时区**零点换货、免费基础包每天一次），连带把说明文案里的
    「每 15 分钟」改成「每天 00:00」。同样走 ``PATCHES``。
-4. 在 ``</head>`` 之前插入 ``<script src="config.js"></script>``（**外链、不内联**：
+5. **网页端「分享」改成「转移」语义**：原版点分享只把卡画成图片 + 生成礼物码，
+   存档一点不动（同一张卡能被无限复制出去）。这里在分享成功之后把这张卡从存档里
+   **移出**（`save.keys` 删 `id:age`，连带清 `cardWishes` / `nameOverrides` /
+   `pastLives` / `favorites`），再调原版 `storeSave()` 触发一次写入——bridge 的
+   防抖上传会把它同步到服务端（服务端只钳制 `packs`、不碰 `keys`）。提示文案同时
+   改成「⚠️ 分享后这张卡会从你的图鉴移出，对方领取后归他所有」。同样走 ``PATCHES``。
+6. 在 ``</head>`` 之前插入 ``<script src="config.js"></script>``（**外链、不内联**：
    它是唯一需要按部署环境改的文件，改它不该逼你重新合成 7MB 页面）与
    bridge.js 的内容（``<script>…</script>``，内联，不产生额外请求）。
 
@@ -31,6 +44,9 @@
 **构建期自检**（宁可构建失败，也不要发布一页白屏）：
 * 成品页面里 ``aboutButton`` / ``dataButton`` / ``marketButton`` 必须出现 0 次，
   且不允许残留 ``byId('…').xxx`` 这种会立刻抛错的裸解引用；
+* 市场残留必须为 0：``id="marketView"``、``byId('marketGrid'/'marketFree'/…)``、
+  ``data-claim`` / ``data-base`` / ``data-free`` 一个都不许剩，``claimGoldPack`` 只许剩
+  那个空桩；
 * 每段内联 ``<script>`` 都用 ``node --check`` 过一遍语法（有 node 才检查）。
 
 之后 ``/bcards/`` 直接返回这份文件即可，服务端不再做字符串注入。
@@ -120,6 +136,58 @@ def _remove_element(html: str, elem_id: str):
 # 原文必须**逐字节**等于原版 index.html 里的片段（7MB 文件不敢手改，所以只能精确匹配）。
 # 幂等：原文找不到但替换后的文本已经在页面里 → 视为"已经打过"，跳过。
 
+# ------------------------------------------------------------ 网页端「分享」= 转移
+#
+# 原版分享动作（`// ---- share ----` 那一段，只有 1 个入口）：
+#   shareButton 的 click → giftSeal.encode() 出码 → giftPicture() 出图 → openDialog('分享', …)
+#   → trophyBump('shares')。**全程不改 save**，所以分享完卡还在图鉴里。
+# 这里在码/图都已经交给用户之后（openDialog 已经把码显示出来了），把这张卡从存档里移出：
+# 语义与 QQ 端 `/分享`（game/api.py::share_card）一致 —— 分享就是送出。
+#
+# 拍卖校验**不在网页端做**：网页拿不到拍卖状态，服务端那侧已经有这条拒绝
+# （game/api.py 的 reason='auctioning'）。原版对"领取来的卡"（save.gifted）本来
+# 就禁止分享，那条逻辑原样保留。
+
+#: 注入标记（哨兵）：成品页面里必须出现，构建自检会查它。
+SHARE_TRANSFER_MARK = '// bcards-share-transfer'
+
+#: 分享对话框 / 分享按钮上必须出现的警告文案（自检查它）。
+SHARE_WARNING = '会从你的图鉴移出'
+
+#: 注入原版脚本作用域的"分享即转移"函数。整段原样插入（见 PATCHES 里「需求 3」那一条）。
+#: 只用原版已有的全局量：save / storeSave / personKey / viewed / showBinder / renderBinder。
+SHARE_TRANSFER_JS = """\
+/* bcards-share-transfer：网页端「分享」= 转移（与 QQ 端 /分享、game/api.py::share_card 同口径）。
+   原版分享只把卡画成图片 + 生成礼物码，存档一点都不动，所以同一张卡能被无限复制出去。
+   这里在码生成之后把这张卡从存档里移出：
+   - 删 save.keys 里的 'id:age'；
+   - 连带清 cardWishes / nameOverrides / pastLives 里同一卡键的条目（否则以后重新抽到
+     同一张卡会继承上一个主人的愿望 / 改名 / 前世），以及 favorites 数组里的同一卡键；
+   - 然后调原版 storeSave() 写档：bridge.js 拦住这次 localStorage.setItem，防抖 500ms 后
+     POST /state 把整份存档传上去（服务端只钳制 packs、不碰 keys，所以删除能真正同步）。
+   拍卖校验不在网页端做：网页拿不到拍卖状态，服务端 game/api.py 那侧已有（拍卖中的卡拒绝
+   分享）。原版对"领取来的卡"（save.gifted）本来就禁止分享，那条逻辑原样保留。 */
+function removeCardAfterShare(key){
+  try{
+    if(!key||!save||!Array.isArray(save.keys))return;
+    const at=save.keys.indexOf(key);
+    if(at<0)return;                                 // 本来就不在图鉴里：不写档，免得多传一次
+    save.keys.splice(at,1);
+    for(const bag of [save.cardWishes,save.nameOverrides,save.pastLives]){
+      if(bag&&Object.prototype.hasOwnProperty.call(bag,key))delete bag[key];
+    }
+    if(Array.isArray(save.favorites)){
+      const starred=save.favorites.indexOf(key);
+      if(starred>=0)save.favorites.splice(starred,1);
+    }
+    if(typeof storeSave==='function')storeSave();   // 第一次写入：bridge 的防抖上传从这里接走
+    if(viewed&&personKey(viewed)===key)viewed=null; // 这张卡已经不属于玩家，别再当"当前查看的卡"
+    if(typeof showBinder==='function')showBinder(); // 原版：renderBinder() + show('binder')
+    else if(typeof renderBinder==='function')renderBinder();
+  }catch(e){}
+}
+"""
+
 PATCHES = [
     # ---------------- 需求 1：删掉三个入口以后，页面 JS 里不能再碰它们 ----------------
     (
@@ -178,6 +246,14 @@ PATCHES = [
         "    const button=byId(id),active=key===target;\n"
         "    if(!button)continue; // 入口可能已从本构建中删除\n"
         "    button.classList.toggle('selected',active);\n",
+    ),
+    (
+        '市场视图已删：views 里若还留着 market:byId(\'marketView\')=null，每次 show() 切屏都会'
+        '对着 null 写 .hidden → TypeError → 白屏',
+        "const views={home:byId('homeView'),result:byId('resultView'),binder:byId('binderView'),"
+        "market:byId('marketView'),trophy:byId('trophyView')};",
+        "const views={home:byId('homeView'),result:byId('resultView'),binder:byId('binderView'),"
+        "trophy:byId('trophyView')};",
     ),
     (
         '市场角标：原来靠市场按钮上的 .entry-badge，按钮已删 → button.querySelector 会抛 TypeError；'
@@ -255,10 +331,13 @@ PATCHES = [
         "  if(!(at>0)||dayKey(new Date(at))!==dayKey(new Date()))return 0;\n"
         "  const now=Date.now();return Math.max(0,nextMidnight(now)-now);};\n",
     ),
+    # 注：原版 tickMarket() 里那句 `shelfEnd=(shelfSlot(now)+1)*SHELF_INTERVAL`（货架倒计时的终点）
+    # 这轮随 tickMarket() 整个函数被安全化成空桩了，不需要再改它——每日零点的规则仍然活在
+    # slotKey()/nextMidnight() 里（marketState() 换货就靠它们，和后端 slot_key() 一致）。
     (
-        '货架倒计时的终点：原来是"下一个 15 分钟整点"，改成"明天 00:00"',
-        "  const shelfEnd=(shelfSlot(now)+1)*SHELF_INTERVAL;\n",
-        "  const shelfEnd=nextMidnight(now);\n",
+        '市场视图的秒级心跳变量：showMarket() 已安全化成空桩，唯一的读写点没了，变量一起删',
+        "let marketTimer=0;\n",
+        "/* 市场视图已删：秒级心跳变量不再需要。 */\n",
     ),
     (
         '说明文案（中文）：市场每 15 分钟换一批货 → 每天 00:00 换一批货',
@@ -269,6 +348,39 @@ PATCHES = [
         '说明文案（英文）：同上',
         "      'The market restocks every fifteen minutes, and gifts are limited to three a day.',\n",
         "      'The market restocks once a day at 00:00, and gifts are limited to three a day.',\n",
+    ),
+    # ---------------- 需求 3：网页端「分享」= 转移（原版只复制，不改存档） ----------------
+    (
+        '分享对话框的说明原来写着"分享不会使你失去这张卡"——口径反了：网页端分享就是送出，'
+        '卡会从图鉴移出。改成明确警告（外加上面弹出的码/图片仍在，用户可以先保存/复制）',
+        '<p class="share-note">分享不会使你失去这张卡，其他人可以通过首页的礼物入口领取</p>',
+        '<p class="share-note">⚠️ 分享后这张卡会从你的图鉴移出，对方领取后归他所有'
+        '（请先保存图片或复制上面的分享代码）</p>',
+    ),
+    (
+        '分享按钮上加同一句警告（title 提示）：按钮里的 <span>分享</span> 由原版脚本'
+        "用 innerHTML 重绘，title 写在元素属性上不受影响",
+        '<div class="share-row" id="shareRow" hidden><button type="button" class="share-button" '
+        'id="shareButton"></button></div>',
+        '<div class="share-row" id="shareRow" hidden><button type="button" class="share-button" '
+        'id="shareButton" title="⚠️ 分享后这张卡会从你的图鉴移出，对方领取后归他所有"></button></div>',
+    ),
+    (
+        '在分享动作所在的作用域里注入 removeCardAfterShare()（原版全局量 save / storeSave / '
+        'personKey / viewed / showBinder 都在同一段脚本里）；哨兵 ' + SHARE_TRANSFER_MARK,
+        "// ---- share ----\n"
+        "const shareButton=byId('shareButton');\n",
+        "// ---- share ----\n"
+        + SHARE_TRANSFER_JS +
+        "const shareButton=byId('shareButton');\n",
+    ),
+    (
+        '分享成功后立刻把这张卡从存档里移出（openDialog 已经把码/图片交给用户、'
+        'trophyBump 记完分享数之后）。这是唯一一个分享入口，挂在这里就够',
+        "  trophyBump('shares');\n});\n",
+        "  trophyBump('shares');\n"
+        "  removeCardAfterShare(key); " + SHARE_TRANSFER_MARK + "：分享即转移，卡随即从图鉴移出\n"
+        "});\n",
     ),
 ]
 
@@ -289,6 +401,137 @@ def _apply_patches(html: str):
     return html, applied, None
 
 
+# ============================================================ 整段删掉的非入口元素
+#
+# 市场视图容器 ``<section id="marketView">…</section>``：和三个按钮一样用
+# :func:`_remove_element` 按 id 配对闭合标签整段切掉（含 marketFree / marketBar /
+# marketGrid 等子节点），页面里连"市场"这一屏都不存在了。
+
+#: 额外要整段删掉的元素 id（市场视图）
+DELETE_VIEW_IDS = ('marketView',)
+
+# ============================================================ 市场 UI / 领取逻辑「安全化」
+#
+# 为什么不是"整段删函数体"的随便手术：这些函数被原版代码多处调用（`show()` 刷新、
+# `langchange` 重绘、60 秒心跳、点击回调），把名字删掉就会变成 ReferenceError → 白屏。
+# 所以**保留函数名、只把函数体换成最小桩**：任何残留调用都变成一次无害的 no-op。
+#
+# 圈定方式：从行首的 `function NAME(` 起，到其后**第一个行首的 `}`**（原版风格：函数闭合括号
+# 独占一行、不缩进）。圈完立刻用三道校验证明没圈错——片段里只能有 1 个顶层 `function`、
+# 必须以 `\n}` 结尾、必须含有原函数体独有的指纹片段；任何一项不符就让构建失败，
+# 宁可不发版也不发一页白屏。最后整页每段 `<script>` 还要过 `node --check`。
+
+#: (为什么, 函数名, 桩, 指纹片段们)
+NEUTRALIZE_FUNCTIONS = [
+    (
+        '免费黄金包领取：纯客户端加包 → 上传后被后端 clamp 削掉（等于白领），而且视图已删',
+        'claimGoldPack',
+        "function claimGoldPack(){/* 已删除：市场视图没了，且纯客户端发放的包会被后端 clamp 削掉 */}",
+        ('MARKET_FREE', 'goldClaimLevel'),
+    ),
+    (
+        '货架/基础包倒计时：视图已删，原来的 byId(\'marketGrid\') 是 null',
+        'tickMarket',
+        "function tickMarket(){/* 已删除：没有市场视图需要倒计时 */}",
+        ("byId('marketGrid')", 'shelfEnd'),
+    ),
+    (
+        '基础包免费领取卡片渲染：视图已删，原来的 byId(\'marketFree\') 是 null',
+        'renderBaseOffer',
+        "function renderBaseOffer(){/* 已删除：没有市场视图可渲染 */}",
+        ("byId('baseOffer')", "byId('marketFree')"),
+    ),
+    (
+        '市场整屏渲染（含 data-claim / data-free 的领取按钮模板）：视图已删，byId() 全变 null',
+        'renderMarket',
+        "function renderMarket(){/* 已删除：市场视图与领取按钮都不在页面里了 */}",
+        ("byId('marketFree')", 'data-claim', 'grid.innerHTML'),
+    ),
+    (
+        '打开市场：视图已删（show(\'market\') 会找不到 marketView），入口也早已删除',
+        'showMarket',
+        "function showMarket(){/* 已删除：市场视图与入口都不在页面里了 */}",
+        ("screen==='market'", 'renderMarket()'),
+    ),
+]
+
+#: (为什么, 起点正则, 结束标记, 替换成什么, 指纹片段们)
+DROP_STATEMENTS = [
+    (
+        '市场视图的整段点击领取逻辑（[data-claim] / [data-base] / [data-free] 三个领取入口）：'
+        "视图已删，byId('marketView') 是 null，这条 addEventListener 在启动时就会抛 TypeError",
+        r"^byId\('marketView'\)\.addEventListener\('click',",
+        '\n});',
+        '/* 市场视图的点击领取分支随视图一起删除。 */',
+        ('data-claim', 'data-base', 'data-free'),
+    ),
+]
+
+
+def _replace_region(html: str, start_pattern: str, end_marker: str, replacement: str,
+                    fingerprints, reason: str, validator=None):
+    """圈定「起点正则 → 其后第一个 end_marker」这段代码，整段换成 ``replacement``。
+
+    返回 ``(新 html, 错误信息)``。幂等：``replacement`` 已经在页面里就跳过。
+    三道保险：找不到起点/终点报错；指纹片段不全报错（说明圈错了位置）；
+    可选 ``validator(segment)`` 再补一道（比如"只能有一个顶层 function"）。
+    """
+    if replacement in html:
+        return html, None
+    found = re.search(start_pattern, html, re.M)
+    if found is None:
+        return None, f'找不到要处理的代码位置（{reason}）'
+    end = html.find(end_marker, found.end())
+    if end < 0:
+        return None, f'找不到 {end_marker!r} 结束标记，拒绝半截删除（{reason}）'
+    segment = html[found.start():end + len(end_marker)]
+    missing = [item for item in fingerprints if item not in segment]
+    if missing:
+        return None, f'圈出来的代码缺指纹 {missing}，不敢替换（{reason}）'
+    if validator is not None:
+        problem = validator(segment)
+        if problem:
+            return None, f'{problem}（{reason}）'
+    return html[:found.start()] + replacement + html[end + len(end_marker):], None
+
+
+def _stub_function(html: str, name: str, stub: str, fingerprints, reason: str):
+    """把一个顶层 ``function NAME(...){…}`` 的函数体换成 ``stub``（函数名保留）。"""
+
+    def only_one_function(segment: str):
+        if not segment.endswith('\n}'):
+            return '片段不是以行首 } 结尾，可能圈歪了'
+        if len(re.findall(r'^function\s', segment, re.M)) != 1:
+            return '片段里不止一个顶层 function，圈过界了'
+        return None
+
+    return _replace_region(html, r'^function\s+' + re.escape(name) + r'\s*\(',
+                           '\n}', stub, fingerprints, reason, only_one_function)
+
+
+def _neutralize_market(html: str):
+    """删市场视图、把市场 UI/领取函数安全化。返回 ``(新 html, 已处理条数, 错误信息)``。"""
+    done = 0
+    for reason, name, stub, fingerprints in NEUTRALIZE_FUNCTIONS:
+        new_html, error = _stub_function(html, name, stub, fingerprints, reason)
+        if error:
+            return html, done, error
+        if new_html is not html:
+            done += 1
+            print(f'已安全化函数 {name}()：{reason}')
+        html = new_html
+    for reason, start_pattern, end_marker, replacement, fingerprints in DROP_STATEMENTS:
+        new_html, error = _replace_region(html, start_pattern, end_marker, replacement,
+                                          fingerprints, reason)
+        if error:
+            return html, done, error
+        if new_html is not html:
+            done += 1
+            print('已删除市场视图的点击领取分支（[data-claim] / [data-base] / [data-free]）')
+        html = new_html
+    return html, done, None
+
+
 #: 会立刻抛 TypeError 的裸解引用（``byId('x').foo`` / ``getElementById('x').foo``）
 _DEREF = re.compile(
     r'(?:byId|getElementById)\s*\(\s*[\'"](?:' + '|'.join(DELETE_IDS) + r')[\'"]\s*\)\s*[.\[]')
@@ -296,6 +539,19 @@ _DEREF = re.compile(
 #: 补丁里**整段删掉**的函数：删了定义就不能再有任何调用（否则 ReferenceError → 白屏）。
 #: node --check 只查语法，查不出这种"调用一个已经不存在的函数"，所以单独列出来查。
 REMOVED_SYMBOLS = ('paintAboutButton', 'paintDataButton')
+
+#: 市场视图删干净以后，这些字符串一个都不该再出现（都是"市场 DOM / 领取动作"的痕迹）。
+#: 只看"能不能碰到元素"这一类，不看 CSS：几条 ``#marketView …`` / ``#baseOffer{…}`` 的样式规则
+#: 留在 ``<style>`` 里是无害的（选择器匹配不到任何节点），删它们反而容易误伤共用的
+#: ``.offer`` / ``.claim`` 样式，所以刻意保留。
+#: ``claimGoldPack`` 不在表里：它保留了一个"安全化"的空桩（函数名留着，残留调用不会炸），
+#: 单独断言"只剩这一处"。
+GONE_TOKENS = (
+    'id="marketView"', "byId('marketView')", "getElementById('marketView')",
+    "byId('marketGrid')", "byId('marketFree')", "byId('marketTimer')",
+    "byId('baseOffer')", "byId('baseTimer')", "byId('freeTimer')",
+    'data-claim', 'data-base', 'data-free',
+)
 
 
 def _audit_build(html: str):
@@ -315,6 +571,27 @@ def _audit_build(html: str):
         if hits:
             spots = '; '.join(repr(html[max(0, at - 60):at + 60]) for at in hits[:3])
             return f'{symbol} 的定义已删除，但页面里仍有 {len(hits)} 处引用：{spots}'
+
+    # 市场 UI / 领取动作的痕迹必须一个不剩（视图删了、领取逻辑安全化了）
+    for token in GONE_TOKENS:
+        hits = [m.start() for m in re.finditer(re.escape(token), html)]
+        if hits:
+            spots = '; '.join(repr(html[max(0, at - 60):at + 60]) for at in hits[:3])
+            return f'市场残留：{token!r} 仍出现 {len(hits)} 处：{spots}'
+    # claimGoldPack 只允许剩"安全化"的那一个空桩
+    kept = html.count('claimGoldPack')
+    if kept != 1 or 'function claimGoldPack(' not in html:
+        return f'claimGoldPack 应只剩 1 处安全化空桩，实际 {kept} 处'
+
+    # 网页端「分享 = 转移」必须真的挂上了：哨兵 + 函数定义 + 调用点 + 警告文案
+    if SHARE_TRANSFER_MARK not in html:
+        return f'分享=转移的注入缺失：页面里找不到哨兵 {SHARE_TRANSFER_MARK}'
+    if 'function removeCardAfterShare(key){' not in html:
+        return '分享=转移：找不到注入的 removeCardAfterShare() 定义'
+    if '\n  removeCardAfterShare(key);' not in html:
+        return '分享=转移：分享成功后没有调用 removeCardAfterShare(key)（卡不会被移出）'
+    if SHARE_WARNING not in html:
+        return f'分享=转移：提示文案缺失（应含 {SHARE_WARNING!r}）'
     return None
 
 
@@ -409,7 +686,7 @@ def _replace_inline_bridge(html: str, script: str):
 
 
 def _prepare(html: str):
-    """需求 1 + 需求 2：删元素 → 打补丁 → 自检。返回 ``(新 html, 错误信息)``。"""
+    """删入口元素 / 市场视图 → 打补丁 → 安全化市场 JS → 自检。返回 ``(新 html, 错误信息)``。"""
     removed = []
     for elem_id in DELETE_IDS:
         result = _remove_element(html, elem_id)
@@ -422,6 +699,14 @@ def _prepare(html: str):
     else:
         print('三个入口元素已经不在页面里（幂等跳过）')
 
+    for view_id in DELETE_VIEW_IDS:
+        result = _remove_element(html, view_id)
+        if result is None:
+            print(f'市场视图 #{view_id} 已经不在页面里（幂等跳过）')
+            continue
+        html, tag = result
+        print(f'已从原版页面删除整个市场视图：<{tag} id="{view_id}">…</{tag}>')
+
     html, applied, error = _apply_patches(html)
     if error:
         print(error, file=sys.stderr)
@@ -429,11 +714,18 @@ def _prepare(html: str):
     print(f'构建期补丁：本次应用 {applied} / {len(PATCHES)} 条'
           f'（其余此前已应用）')
 
+    html, done, error = _neutralize_market(html)
+    if error:
+        print('市场安全化失败：' + error, file=sys.stderr)
+        return None, error
+    print(f'市场 UI / 领取逻辑安全化：本次处理 {done} 处（其余此前已处理）')
+
     error = _audit_build(html)
     if error:
         print('自检失败：' + error, file=sys.stderr)
         return None, error
-    print('自检通过：三个入口的 id 0 次出现、无裸解引用、被删函数无残留调用')
+    print('自检通过：三个入口 id 与市场视图 0 次出现、无裸解引用、无残留调用；'
+          '分享成功即移出这张卡（网页端 = 转移）已挂上')
     return html, None
 
 

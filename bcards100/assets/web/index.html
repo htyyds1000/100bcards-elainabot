@@ -1449,15 +1449,10 @@ html.tab-layout #frame>main>section:not(#homeView){flex-shrink:0;padding-top:12p
     <div class="result-bar"><button class="back" id="resultBack"><span data-icon="back"></span><span id="resultBackLabel">返回开包</span></button><span class="result-progress" id="resultProgress" hidden></span><button class="icon-button favorite" id="favoriteButton" data-icon="heart" aria-label="收藏档案" aria-pressed="false"></button></div>
     <p class="past-line" id="pastLine" hidden></p>
     <div class="card-stage" id="cardStage"><div class="pool" aria-hidden="true"><i></i><i></i><i></i></div><div class="aura" aria-hidden="true"></div><div class="card-stack" id="cardStack" aria-hidden="true"></div><article class="card" id="personCard"></article></div>
-    <div class="share-row" id="shareRow" hidden><button type="button" class="share-button" id="shareButton"></button></div>
+    <div class="share-row" id="shareRow" hidden><button type="button" class="share-button" id="shareButton" title="⚠️ 分享后这张卡会从你的图鉴移出，对方领取后归他所有"></button></div>
     <div class="cta-row"><button class="primary" id="againButton"><span class="lead" data-icon="star"></span><span id="againLabel">下一包</span><span class="again-dots" id="againDots" aria-hidden="true"></span><span class="arrow" data-icon="arrow"></span></button></div>
   </section>
-  <section class="market" id="marketView" hidden aria-labelledby="marketTitle">
-    <h2 id="marketTitle">市场</h2>
-    <div class="market-free" id="marketFree"></div>
-    <div class="market-bar"><p class="market-timer" id="marketTimer"></p></div>
-    <div class="market-grid" id="marketGrid"></div>
-  </section>
+  
   <section class="market trophy" id="trophyView" hidden aria-labelledby="trophyTitle">
     <h2 id="trophyTitle">奖杯<span class="trophy-count" id="trophyCount"></span></h2>
     <div class="trophy-list" id="trophyList"></div>
@@ -11990,7 +11985,7 @@ function cardGrade({tier,score},key=''){
   return `<button type="button" class="rarity card-grade ${grade}" data-score-rank="${key}" aria-label="${grade} ${score}，查看卡片排名">${grade}<strong>${score}</strong></button>`;
 }
 const serial=p=>`<span class="serial">NO. ${String(p.id).padStart(11,'0')}</span>`;
-const views={home:byId('homeView'),result:byId('resultView'),binder:byId('binderView'),market:byId('marketView'),trophy:byId('trophyView')};
+const views={home:byId('homeView'),result:byId('resultView'),binder:byId('binderView'),trophy:byId('trophyView')};
 const stage=byId('stage'),pouch=byId('pouch'),card=byId('personCard'),cardStage=byId('cardStage'),dialog=byId('dialog'),packWrap=byId('packWrap');
 let screen='home',viewed=null,resultSource='home',binderReturn=null,opening=false,binderFilter=false,binderTier=null,binderPage=0,returnFocus=null;
 const BINDER_PAGE=20;
@@ -13083,44 +13078,12 @@ function updateMarketDot(){
   marketState();
 }
 setInterval(()=>{if(screen==='home')updateMarketDot();},60000);
-let marketTimer=0;
-function tickMarket(){
-  const now=Date.now(),m=marketState(now);
-  if(byId('marketGrid').dataset.slot!==m.slot){renderMarket(m);return;}
-  const shelfEnd=nextMidnight(now);
-  const pad=s=>[Math.floor(s/3600),Math.floor(s%3600/60),s%60].map(v=>String(v).padStart(2,'0')).join(':');
-  byId('marketTimer').innerHTML=`货架重置 <b>${pad(Math.ceil((shelfEnd-now)/1000))}</b>`;
-  const left=baseLeft(m),box=byId('baseOffer');
-  if(box&&box.classList.contains('taken')!==(left>0))renderBaseOffer();
-  else if(left)byId('baseTimer').innerHTML=`重置 <b>${pad(Math.ceil(left/1000))}</b>`;
-}
+/* 市场视图已删：秒级心跳变量不再需要。 */
+function tickMarket(){/* 已删除：没有市场视图需要倒计时 */}
 const MARKET_FREE='goldFamous:1';
 const FREE_CLAIM_LABEL='免费领取<i class="entry-badge" aria-hidden="true">1</i>';
-function renderBaseOffer(){
-  const left=baseLeft(marketState());let box=byId('baseOffer');
-  if(!box){box=document.createElement('div');box.id='baseOffer';byId('marketFree').after(box);}
-  const oldCanvas=box.querySelector('canvas');
-  if(oldCanvas)unmountMiniPack(oldCanvas);
-  box.className='offer free base'+(left?' taken':'');
-  box.innerHTML=`<div class="offer-pack"><canvas data-mini="${BASE_GIFT}" aria-hidden="true"></canvas></div><div class="free-side"><div class="offer-name">${packKind(BASE_GIFT).name}<span> ×${BASE_GIFT_N}</span></div><p class="market-timer free-timer" id="baseTimer">${left?'':'&nbsp;'}</p><button type="button" class="claim" data-base ${left?'disabled':''}>${left?'已领取':FREE_CLAIM_LABEL}</button></div>`;
-  mountMiniPack(box.querySelector('canvas'),BASE_GIFT,1.1,.05);
-}
-function renderMarket(state=marketState()){
-  const gold=goldTaken(state),free=byId('marketFree'),grid=byId('marketGrid');
-  free.querySelectorAll('canvas').forEach(unmountMiniPack);
-  grid.querySelectorAll('canvas').forEach(unmountMiniPack);
-  free.innerHTML=`<div class="offer free famous-offer${gold?' locked':''}"><div class="offer-pack"><canvas data-mini="${MARKET_FREE}" aria-hidden="true"></canvas></div><div class="free-side"><div class="offer-name">${packKind(MARKET_FREE).name}</div><p class="market-timer free-timer" id="freeTimer">${goldNeed(state)}级可免费领取</p><button type="button" class="claim" data-free ${gold?'disabled':''}>${FREE_CLAIM_LABEL}</button></div></div>`;
-  mountMiniPack(free.querySelector('canvas'),MARKET_FREE,.4,-.05);
-  renderBaseOffer();
-  grid.dataset.slot=state.slot;
-  grid.innerHTML=state.offers.map((key,i)=>{
-    const taken=state.claimed.includes(i),kind=packKind(key);
-    return `<div class="offer shelf-${shelfOf(key)}${kind.famous?' famous-offer':''}${taken?' taken':''}" style="--i:${i}"><div class="offer-pack"><canvas data-mini="${key}" aria-hidden="true"></canvas></div><div class="offer-name">${kind.name}</div><button type="button" class="claim" data-claim="${i}" ${taken?'disabled':''}>${taken?'已领取':'领取'}</button></div>`;
-  }).join('');
-  grid.querySelectorAll('[data-mini]').forEach((c,i)=>mountMiniPack(c,c.dataset.mini,i*1.3,i%2?.06:-.06));
-  tickMarket();
-  updateMarketDot();
-}
+function renderBaseOffer(){/* 已删除：没有市场视图可渲染 */}
+function renderMarket(){/* 已删除：市场视图与领取按钮都不在页面里了 */}
 function animateMarketClaim(button,tier){
   const offer=button.closest('.offer');
   offer.classList.add('claiming');
@@ -13128,57 +13091,10 @@ function animateMarketClaim(button,tier){
   floatDots(r.x+r.width/2,r.y+r.height/2,tier,26,r.width*.4);
   return offer;
 }
-function claimGoldPack(button,state){
-  if(goldTaken(state))return;
-  state.goldClaimLevel=goldNeed(state);
-  save.packs[MARKET_FREE]=(save.packs[MARKET_FREE]??0)+1;
-  storeSave();sfx('claim');trophyBump('market');
-  const offer=animateMarketClaim(button,SHELF_TIER.gold);
-  button.disabled=true;
-  byId('freeTimer').textContent=goldNeed(state)+'级可免费领取';
-  setTimeout(()=>{
-    offer.classList.remove('claiming');
-    const locked=goldTaken(state);
-    offer.classList.toggle('locked',locked);
-    button.disabled=locked;
-  },520);
-  updateMarketDot();
-}
-function showMarket(){
-  if(opening||chestBusy||screen==='market')return;
-  sfx('nav');renderMarket();show('market');
-  clearInterval(marketTimer);marketTimer=setInterval(()=>{if(screen==='market')tickMarket();else clearInterval(marketTimer);},1000);
-}
+function claimGoldPack(){/* 已删除：市场视图没了，且纯客户端发放的包会被后端 clamp 削掉 */}
+function showMarket(){/* 已删除：市场视图与入口都不在页面里了 */}
 /* 市场入口已在本构建中删除：showMarket 仍保留，但不再有按钮绑定（商店走 shop.html）。 */
-byId('marketView').addEventListener('click',event=>{
-  const button=event.target.closest('[data-claim],[data-free],[data-base]');
-  if(!button||button.disabled)return;
-  const state=marketState();
-  if('free' in button.dataset){claimGoldPack(button,state);return;}
-  if('base' in button.dataset){
-    if(baseLeft(state))return;
-    state.baseAt=Date.now();save.packs[BASE_GIFT]=(save.packs[BASE_GIFT]??0)+BASE_GIFT_N;
-    storeSave();sfx('claim');trophyBump('market');
-    const offer=animateMarketClaim(button,0);
-    button.disabled=true;button.textContent='已领取';
-    setTimeout(()=>{offer.classList.add('taken');tickMarket();},520);
-    updateMarketDot();return;
-  }
-  // The button may still represent the old shelf if a timer was delayed in the background.
-  if(button.closest('#marketGrid').dataset.slot!==state.slot){renderMarket(state);return;}
-  const i=Number(button.dataset.claim),key=state.offers[i];
-  if(!key||state.claimed.includes(i))return;
-  state.claimed.push(i);
-  const k=key.split(':')[0];
-  // Remember claimed name packs for saves carried back to the ad-supported build.
-  if((k==='past'||k==='namesake')&&!save.freeUsed.includes(k))save.freeUsed.push(k);
-  save.packs[key]=(save.packs[key]??0)+1;
-  storeSave();sfx('claim');trophyBump('market');
-  const offer=animateMarketClaim(button,SHELF_TIER[shelfOf(key)]??0);
-  button.disabled=true;button.textContent='已领取';setTimeout(()=>offer.classList.add('taken'),520);
-  if(packKind(key).ad==='first')byId('marketGrid').querySelectorAll('[data-claim]').forEach(b=>{if(!b.disabled&&state.offers[b.dataset.claim].split(':')[0]===k)b.innerHTML=claimLabel(state.offers[b.dataset.claim]);});
-  updateMarketDot();
-});
+/* 市场视图的点击领取分支随视图一起删除。 */
 
 /* ---------- pack tray: the other packs wait in a shallow groove under the pack ---------- */
 const tray=byId('tray'),trayWrap=byId('trayWrap');
@@ -13359,6 +13275,35 @@ function readGiftPicture(image){
   return null;
 }
 // ---- share ----
+/* bcards-share-transfer：网页端「分享」= 转移（与 QQ 端 /分享、game/api.py::share_card 同口径）。
+   原版分享只把卡画成图片 + 生成礼物码，存档一点都不动，所以同一张卡能被无限复制出去。
+   这里在码生成之后把这张卡从存档里移出：
+   - 删 save.keys 里的 'id:age'；
+   - 连带清 cardWishes / nameOverrides / pastLives 里同一卡键的条目（否则以后重新抽到
+     同一张卡会继承上一个主人的愿望 / 改名 / 前世），以及 favorites 数组里的同一卡键；
+   - 然后调原版 storeSave() 写档：bridge.js 拦住这次 localStorage.setItem，防抖 500ms 后
+     POST /state 把整份存档传上去（服务端只钳制 packs、不碰 keys，所以删除能真正同步）。
+   拍卖校验不在网页端做：网页拿不到拍卖状态，服务端 game/api.py 那侧已有（拍卖中的卡拒绝
+   分享）。原版对"领取来的卡"（save.gifted）本来就禁止分享，那条逻辑原样保留。 */
+function removeCardAfterShare(key){
+  try{
+    if(!key||!save||!Array.isArray(save.keys))return;
+    const at=save.keys.indexOf(key);
+    if(at<0)return;                                 // 本来就不在图鉴里：不写档，免得多传一次
+    save.keys.splice(at,1);
+    for(const bag of [save.cardWishes,save.nameOverrides,save.pastLives]){
+      if(bag&&Object.prototype.hasOwnProperty.call(bag,key))delete bag[key];
+    }
+    if(Array.isArray(save.favorites)){
+      const starred=save.favorites.indexOf(key);
+      if(starred>=0)save.favorites.splice(starred,1);
+    }
+    if(typeof storeSave==='function')storeSave();   // 第一次写入：bridge 的防抖上传从这里接走
+    if(viewed&&personKey(viewed)===key)viewed=null; // 这张卡已经不属于玩家，别再当"当前查看的卡"
+    if(typeof showBinder==='function')showBinder(); // 原版：renderBinder() + show('binder')
+    else if(typeof renderBinder==='function')renderBinder();
+  }catch(e){}
+}
 const shareButton=byId('shareButton');
 shareButton.innerHTML=`<svg viewBox="0 0 24 24" aria-hidden="true"><rect x="8.5" y="3.5" width="11" height="15" rx="2" fill="none" stroke="currentColor" stroke-width="1.8"/><path d="M5.5 7.5v11a2 2 0 0 0 2 2h8" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/></svg><span>分享</span>`;
 let sharePicture=null;
@@ -13369,8 +13314,9 @@ shareButton.addEventListener('click',()=>{
   if(isGifted(key)){openDialog('分享','<p>只能分享自己打开卡包获得的卡片</p>');return;}
   const code=giftSeal.encode(viewed.id,viewed.age,save.cardWishes[key]??0);
   sharePicture=giftPicture(viewed,code,byId('personName').textContent);
-  openDialog('分享',`<p class="share-sub">让其他人也拥有这张卡！</p><img class="share-picture" alt="" src="${sharePicture.toDataURL('image/png')}"><p class="share-code">${code}</p><div class="share-actions"><button type="button" class="claim" data-share="save">保存图片</button><button type="button" class="claim" data-share="copy" data-code="${code}">复制代码</button></div><p class="share-note">分享不会使你失去这张卡，其他人可以通过首页的礼物入口领取</p>`);
+  openDialog('分享',`<p class="share-sub">让其他人也拥有这张卡！</p><img class="share-picture" alt="" src="${sharePicture.toDataURL('image/png')}"><p class="share-code">${code}</p><div class="share-actions"><button type="button" class="claim" data-share="save">保存图片</button><button type="button" class="claim" data-share="copy" data-code="${code}">复制代码</button></div><p class="share-note">⚠️ 分享后这张卡会从你的图鉴移出，对方领取后归他所有（请先保存图片或复制上面的分享代码）</p>`);
   trophyBump('shares');
+  removeCardAfterShare(key); // bcards-share-transfer：分享即转移，卡随即从图鉴移出
 });
 async function copyText(text){
   try{await navigator.clipboard.writeText(text);return true;}catch{}

@@ -109,9 +109,12 @@ WEB_AUCTION_PATH = '/api/ext/bcards100/web/auction'
 WEB_AUCTION_CREATE_PATH = '/api/ext/bcards100/web/auction/create'
 WEB_AUCTION_BID_PATH = '/api/ext/bcards100/web/auction/bid'
 WEB_COLLECTION_PATH = '/api/ext/bcards100/web/collection'
-#: 这 6 条（GET 读 / POST 写）全部要 token 认证 + CORS 预检
+#: 网页端「分享 = 送出」：服务端删卡 + 生成礼物码（S3：分享不可绕过、不可复制）
+WEB_SHARE_PATH = '/api/ext/bcards100/web/share'
+#: 这几条（GET 读 / POST 写）全部要 token 认证 + CORS 预检
 WEB_API_PATHS = (WEB_SHOP_PATH, WEB_SHOP_BUY_PATH, WEB_AUCTION_PATH,
-                 WEB_AUCTION_CREATE_PATH, WEB_AUCTION_BID_PATH, WEB_COLLECTION_PATH)
+                 WEB_AUCTION_CREATE_PATH, WEB_AUCTION_BID_PATH, WEB_COLLECTION_PATH,
+                 WEB_SHARE_PATH)
 #: 上架时长下拉框（小时）。后端不强制只认这几档（``game.auction`` 会夹到 1~168），
 #: 这里列出来是给前端下拉框与文档对齐用。
 AUCTION_HOURS = (1, 6, 12, 24, 72)
@@ -165,12 +168,14 @@ def unregister() -> None:
         ('POST', WEB_AUCTION_CREATE_PATH),
         ('POST', WEB_AUCTION_BID_PATH),
         ('GET', WEB_COLLECTION_PATH),
+        ('POST', WEB_SHARE_PATH),
         ('OPTIONS', WEB_SHOP_PATH),
         ('OPTIONS', WEB_SHOP_BUY_PATH),
         ('OPTIONS', WEB_AUCTION_PATH),
         ('OPTIONS', WEB_AUCTION_CREATE_PATH),
         ('OPTIONS', WEB_AUCTION_BID_PATH),
         ('OPTIONS', WEB_COLLECTION_PATH),
+        ('OPTIONS', WEB_SHARE_PATH),
     ):
         unregister_route(method, path)
     # /bcards/ 与 /bcards/bridge.js 挂在 aiohttp 应用路由上（框架只收 /api/ext/**），
@@ -663,10 +668,17 @@ async def api_state_get(request: web.Request):
 @register_route('POST', STATE_PATH, auth=False)
 @_cors_wrap
 async def api_state_post(request: web.Request):
-    """``POST /state``：带 revision 写回存档；revision 对不上 → 409 + 最新存档。
+    """``POST /state``：服务端权威写回（S3：客户端存档只是显示缓存）。
 
-    带 ``{lease_id, action:'draw'}`` 时（S1 抽卡）先做**服务端回放验算**
-    （见 :func:`_lease_write`）：回放结果与上传存档不一致 → 409 + 权威存档。
+    流程：
+
+    1. 有 ``lease_id`` 就**先取用租约**（一次性、带归属 / TTL 校验）；
+    2. :func:`game.webstate.put_authority` 做**服务端权威合并**：卡 / 包 / 开包数 /
+       等级 / 保底 / 剧情 / 市场 / 奖杯全部取服务端（带租约时取回放结果），
+       客户端只能改装饰项（音效、收藏夹、改名、当前卡包……）；
+    3. 落库后把**服务端最终存档**放进响应体 —— 前端拿它覆盖 localStorage，
+       从此"改本地数据"不再有任何效果；
+    4. revision 对不上（别的端先写过）→ **409** + 最新存档，bridge 用它纠正本地镜像。
     """
     openid, denied = await _current_user(request)
     if denied is not None:
@@ -688,52 +700,102 @@ async def api_state_post(request: web.Request):
         return _error('缺少 save 字段（应为存档对象）', 400)
     revision = payload.get('revision', 0)
     lease_id = payload.get('lease_id')
+    lease = None
     if isinstance(lease_id, str) and lease_id.strip():
-        # ---- S1：带租约（这次写回来自一次开包）→ 服务端回放验算 ----
+        # ---- S1：带租约（这次写回来自一次开包）→ 服务端按 seed 回放结算 ----
         try:
-            result = await asyncio.to_thread(
-                _lease_write, openid, save, lease_id.strip(), revision)
-        except ValueError as error:
-            return _error(str(error), 400)
+            lease = await asyncio.to_thread(draw_lease.consume, lease_id.strip(), openid)
         except Exception:
-            runtime.log.exception('抽卡回放校验失败')
-            return _error('存档写回失败，请稍后再试', 500)
-        if result.get('status') == 200:
-            return web.json_response(result['body'])
-        return _conflict_response(openid, result)
-    # ---- 没有租约：降级校验（S1 只记 suspicious，strict=true 才拒绝）----
+            runtime.log.exception('取用抽卡租约失败（按"没有租约"处理）')
+            lease = None
+        if lease is None:
+            runtime.log.warning(f'抽卡租约无效 / 过期 / 已用过（{openid}），本次按无租约处理')
     try:
-        blocked = await asyncio.to_thread(_degraded_write, openid, save, revision)
-    except Exception:
-        runtime.log.exception('降级校验失败（忽略，照旧写回）')
-        blocked = None
-    if blocked is not None:
-        return _conflict_response(openid, blocked)
-    try:
-        ok, _latest = await asyncio.to_thread(
-            webstate.put_state, openid, save, revision)
+        result = await asyncio.to_thread(
+            webstate.put_authority, openid, save, revision, lease)
     except ValueError as error:
         return _error(str(error), 400)
     except Exception:
         runtime.log.exception('存档写回失败')
         return _error('存档写回失败，请稍后再试', 500)
-    if not ok:
-        try:
-            state = await asyncio.to_thread(webstate.get_state, openid)
-        except Exception:
-            runtime.log.exception('读取最新存档失败')
-            return _error('存档已被其它端更新，但读取最新存档失败，请刷新页面', 500)
-        return web.json_response({
-            'ok': False,
-            'error': '存档已被其它端更新，已采用较新的一份',
-            'save': state['save'],
-            'revision': state['revision'],
-        }, status=409)
+    if not result.get('ok'):
+        # 乐观锁 / strict 拒绝：把服务端权威存档交回前端（bridge 收到 409 就纠正本地）
+        return _conflict_response(openid, result)
+    body = {
+        'ok': True,
+        'revision': result.get('revision'),
+        'save': result.get('save'),          # 服务端最终存档：前端拿它覆盖本地镜像
+        'mode': result.get('mode'),          # lease / bare / legacy / legacy-debug
+        'lease': 'ok' if lease else None,
+        'lease_reason': result.get('lease_reason'),
+        'cards': result.get('cards') or [],  # 这次真实结算进存档的卡（回放结果）
+    }
+    ignored = result.get('ignored') or []
+    if ignored:
+        # 客户端"多出来"的卡：服务端没认（改本地数据 / 租约对不上），明确告诉前端
+        body['ignored'] = ignored
+        body['warn'] = f'服务端已忽略客户端新增的 {len(ignored)} 张卡（以服务端存档为准）'
+    cosmetic = result.get('cosmetic') or {}
+    if cosmetic.get('dropped'):
+        body['cosmetic_dropped'] = list(cosmetic.get('dropped') or [])
+    return web.json_response(body)
+
+
+def _conflict_response(openid: str, result: dict) -> web.Response:
+    """409：把服务端权威存档整份交回前端（bridge 用它覆盖 localStorage 并刷新）。
+
+    为什么不是 5xx：这不是错误，而是"你这边的存档已经落后了，用服务端这份"。
+    ``save`` 在响应体里，前端拿到就能自愈。
+    """
+    body = {
+        'ok': False,
+        'reason': result.get('reason') or 'conflict',
+        'error': '存档已被其它端更新，已采用较新的一份',
+        'save': result.get('save'),
+        'revision': result.get('revision'),
+        'ignored': result.get('ignored') or [],
+    }
+    return web.json_response(body, status=409)
+
+
+@register_route('POST', DRAW_LEASE_PATH, auth=False)
+@_cors_wrap
+async def api_draw_lease(request: web.Request):
+    """``POST /draw/lease``：领一个抽卡租约（``{pack?, revision?}`` → ``{lease_id, seed, ttl}``）。
+
+    为什么要它：网页的抽卡结果由浏览器里的 ``Math.random`` / ``crypto.getRandomValues``
+    决定。开包**之前**先来领一个 seed，把这两个随机源临时换成 ``mulberry32(seed)``
+    的确定性流，服务端就能用同一个 seed 在**自己的存档**上把这一包原样重放一遍，
+    于是"跳过几次随机数想抽 UR""改 localStorage 直接加卡"全部失效。
+
+    * 同一用户同一时刻只有一个可用租约（再领一次会让旧租约立刻作废）；
+    * 一次性：:func:`game.lease.consume` 在 ``POST /state`` 里被调用，用过即失效。
+    """
+    openid, denied = await _current_user(request)
+    if denied is not None:
+        return denied
+    payload = await _read_json(request)
+    if payload is None:
+        return _error('请求体不是合法 JSON', 400)
+    pack = payload.get('pack')
+    pack = str(pack or '').strip()[:64]
+    revision = payload.get('revision', 0)
     try:
-        revision = await asyncio.to_thread(webstate.peek_revision, openid)
+        issued = await asyncio.to_thread(draw_lease.issue, openid, pack, revision)
     except Exception:
-        revision = None
-    return web.json_response({'ok': True, 'revision': revision})
+        runtime.log.exception('签发抽卡租约失败')
+        return _error('领不到抽卡凭证，请稍后再试', 500)
+    try:
+        current = await asyncio.to_thread(webstate.peek_revision, openid)
+    except Exception:
+        current = None
+    return web.json_response({
+        'ok': True,
+        'lease_id': issued.get('lease_id'),
+        'seed': issued.get('seed'),
+        'ttl': issued.get('ttl'),
+        'revision': current,
+    })
 
 
 # ---------------------------------------------------------------------------
@@ -741,6 +803,7 @@ async def api_state_post(request: web.Request):
 # ---------------------------------------------------------------------------
 
 
+@register_route('OPTIONS', WEB_SHARE_PATH, auth=False)
 @register_route('OPTIONS', WEB_COLLECTION_PATH, auth=False)
 @register_route('OPTIONS', WEB_AUCTION_BID_PATH, auth=False)
 @register_route('OPTIONS', WEB_AUCTION_CREATE_PATH, auth=False)
@@ -1237,6 +1300,108 @@ def _collection_page(openid: str, keyword: str, page: int, size: int) -> dict:
 
 
 # ---------------------------------------------------------------------------
+# 网页端「分享 = 送出」：服务端删卡 + 出码（S3）
+# ---------------------------------------------------------------------------
+# 为什么必须走服务端：原版网页的分享只把卡画成图片 + 在浏览器里编码出礼物码，
+# 存档一个字节都不动 —— 同一张卡能被无限复制出去，而"分享=失去"只是页面上的
+# 一句文案（改 localStorage / 直接调接口就没有失去这一步）。
+# 现在网页端分享 = 一次 HTTP 调用：服务端在同一把锁里把卡移出图鉴、落库、出码，
+# 成功了页面才能把码给玩家。没有"客户端删卡"这一步可以绕过。
+
+
+@register_route('POST', WEB_SHARE_PATH, auth=False)
+@_cors_wrap
+async def api_web_share(request: web.Request):
+    """``POST /web/share``：``{uid}`` → 服务端删卡 + 返回礼物码。
+
+    请求：``{'uid': '17252811549:329'}``（也接受 ``card`` / 卡片编号 ``0017252811549-0329``）。
+
+    响应（一律 HTTP 200，业务失败也是 200 + ``ok=false``，前端照 ``reason`` 说话）::
+
+        {'ok': True, 'code': 'XXXX-XXXX-...', 'card': 'id:age', 'name': '卡名',
+         'bits': [0/1 × 125], 'total': 剩余收藏数, 'message': 中文说明'}
+        {'ok': False, 'reason': 'not_owned' | 'auctioning' | 'no_economy' | ...,
+         'error': 中文说明}
+
+    ``reason`` 原样透传 :func:`game.api.share_card` 的那一套：
+    ``invalid``（编号认不出）/ ``pending``（礼物模块缺失）/ ``not_owned``（图鉴里没有）/
+    ``auctioning``（正在拍卖）/ ``encode`` / ``store``（落库失败已回滚）/ ``error``。
+    """
+    openid, denied = await _current_user(request)
+    if denied is not None:
+        return denied
+    if not _take_economy_slot(openid):
+        return _too_fast()
+    payload = await _read_json(request)
+    if payload is None:
+        return _fail('invalid', '请求体不是合法 JSON')
+    card = str(payload.get('uid') or payload.get('card') or '').strip()
+    if not card:
+        return _fail('invalid', '请选择要分享的卡牌')
+    try:
+        result = await asyncio.to_thread(_share_card, openid, card)
+    except Exception:
+        runtime.log.exception('网页端分享卡牌失败')
+        return _fail('error', texts.ERROR_GENERIC)
+    reason = str(result.get('reason') or '')
+    person = result.get('person') or {}
+    common = {'card': result.get('key') or card,
+              'name': person.get('name') or '',
+              'total': int(result.get('total') or 0)}
+    if result.get('ok'):
+        code = str(result.get('code') or '')
+        reply = {'ok': True, 'reason': None, 'error': None, 'code': code}
+        reply.update(common)
+        reply['bits'] = _gift_bits(code)
+        reply['message'] = f"已分享：{common['name'] or '卡牌'}（这张卡已从你的图鉴移出）"
+        return _reply(reply)
+    message = SHARE_REASON_TEXTS.get(reason) or texts.ERROR_GENERIC
+    return _fail(reason or 'error', message, **common)
+
+
+#: 分享失败原因 → 中文文案（与 QQ 端 ``/分享`` 同一套口径）
+SHARE_REASON_TEXTS = {
+    'not_owned': '你的图鉴里没有这张卡（可能已经分享出去或卖掉了）',
+    'auctioning': '这张卡正在拍卖中，先等拍卖结束（或流拍）再分享',
+    'pending': '礼物码模块还没加载，暂时不能分享',
+    'invalid': '卡牌编号认不出来：请刷新页面后重新点分享',
+    'encode': '生成礼物码失败，这张卡没有动，请稍后再试',
+    'store': '存档没写进去，这张卡已经退回来了，请稍后再试',
+    'error': texts.ERROR_GENERIC,
+    'no_economy': texts.NO_ECONOMY,
+}
+
+
+def _share_card(openid: str, card: str) -> dict:
+    """调 :func:`game.api.share_card`（服务端删卡 + 出码）。
+
+    ``api.share_code`` 只是它的"只返回码"包装（同样会删卡），所以这里直接用
+    ``share_card``：失败原因（``not_owned`` / ``auctioning`` …）要原样透传给前端。
+    """
+    share = getattr(api, 'share_card', None)
+    if share is not None:
+        return share(openid, card) or {}
+    # 极端降级：只有 share_code 可用时，码为空即视为失败（绝不假装成功）
+    code = str(api.share_code(openid, card) or '')       # pragma: no cover
+    return {'ok': bool(code), 'reason': None if code else 'error', 'code': code,
+            'key': card, 'person': None, 'total': 0}     # pragma: no cover
+
+
+def _gift_bits(code: str) -> list:
+    """礼物码的 125 个 bit（前端画分享图/水印时用；取不到就空列表）。"""
+    if not code:
+        return []
+    gift = api.module('gift')
+    fn = getattr(gift, 'bits', None) if gift is not None else None
+    if fn is None:
+        return []
+    try:
+        return [int(bit) for bit in fn(code)]
+    except Exception:
+        return []
+
+
+# ---------------------------------------------------------------------------
 # 网页本体：/bcards/ 返回原版 index.html（注入 bridge.js）+ /bcards/bridge.js
 # ---------------------------------------------------------------------------
 
@@ -1605,11 +1770,14 @@ def api_routes() -> list:
         ('GET', WHOAMI_PATH, api_login_whoami),
         ('GET', STATE_PATH, api_state_get),
         ('POST', STATE_PATH, api_state_post),
+        # 抽卡随机数租约（S1/S3）：开包前先领一个 seed，开完包带着 lease_id 回写存档
+        ('POST', DRAW_LEASE_PATH, api_draw_lease),
         # 跨域预检（托管到 GitHub Pages 后，浏览器写存档前会先发 OPTIONS）
         ('OPTIONS', LOGIN_NEW_PATH, api_preflight),
         ('OPTIONS', LOGIN_POLL_PATH, api_preflight),
         ('OPTIONS', WHOAMI_PATH, api_preflight),
         ('OPTIONS', STATE_PATH, api_preflight),
+        ('OPTIONS', DRAW_LEASE_PATH, api_preflight),
         # 网页端金币商店 / 拍卖行（assets/web/shop.html 专用，全部要 token）
         ('GET', WEB_SHOP_PATH, api_web_shop),
         ('POST', WEB_SHOP_BUY_PATH, api_web_shop_buy),
@@ -1617,12 +1785,14 @@ def api_routes() -> list:
         ('POST', WEB_AUCTION_CREATE_PATH, api_web_auction_create),
         ('POST', WEB_AUCTION_BID_PATH, api_web_auction_bid),
         ('GET', WEB_COLLECTION_PATH, api_web_collection),
+        ('POST', WEB_SHARE_PATH, api_web_share),
         ('OPTIONS', WEB_SHOP_PATH, api_preflight),
         ('OPTIONS', WEB_SHOP_BUY_PATH, api_preflight),
         ('OPTIONS', WEB_AUCTION_PATH, api_preflight),
         ('OPTIONS', WEB_AUCTION_CREATE_PATH, api_preflight),
         ('OPTIONS', WEB_AUCTION_BID_PATH, api_preflight),
         ('OPTIONS', WEB_COLLECTION_PATH, api_preflight),
+        ('OPTIONS', WEB_SHARE_PATH, api_preflight),
     ] + admin_routes()
 
 
