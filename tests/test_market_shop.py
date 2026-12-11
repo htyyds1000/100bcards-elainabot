@@ -1,8 +1,9 @@
 """市场货架「领取 → 花金币购买」的用例。
 
-原版货架（``game/market.py``）的规则一个字都没改；改的是 **api 层**：
-``game.api.claim_offer`` 现在先校验、再按档位定价、再走 ``game.economy`` 扣费，
-扣费成功之后才 ``market.claim_offer`` 落库（标记 ``claimed`` + 卡包进 ``save['packs']``）。
+原版货架的**数值规则**一个字都没改（6 个报价、档位权重、张数、价格按档位算）；
+改的只有：**刷新节奏**（``game/market.py`` 改成每天 00:00 本地时间换货、免费基础包
+每天一次）以及 **api 层**（``game.api.claim_offer`` 先校验、再按档位定价、再走
+``game.economy`` 扣费，扣费成功之后才 ``market.claim_offer`` 落库）。
 
 覆盖：
 
@@ -11,7 +12,8 @@
 3. 没有经济模块 → ``reason='no_economy'`` 且不 ``claimed``；
 4. 两处免费渠道（每日基础包 / 等级里程碑黄金包）**一分钱都不扣**；
 5. 价格按卡包档位算、**不随张数变化**（``rare:3`` 与 ``rare:1`` 同价）；
-6. ``/市场`` 的展示：每个报价带金币价，已买下显示"已购买"，免费渠道标"免费"。
+6. ``/市场`` 的展示：每个报价带金币价，已买下显示"已购买"，免费渠道标"免费"；
+7. 每日节奏：货架 slot 是本地日期、跨天重 roll、免费基础包一天只能领一次。
 
 运行方式（在 elainabot 目录下）::
 
@@ -30,7 +32,7 @@ import asyncio
 
 import pytest
 
-#: 固定的毫秒时间戳（原版时间一律是 ``Date.now()`` 量级，基础包 ``baseAt=0`` 才算冷却已过）
+#: 固定的毫秒时间戳（本地时区 2023-11-15，正好落在"今天"的货架上）
 T0 = 1_700_000_000_000
 
 #: 一份固定的货架：稀有包 3 张 / 国家包 5 张 / 超大稀有 10 张 / 黄金名人 1 张 /
@@ -381,3 +383,69 @@ def test_market_offer_line_format():
     # 价格 0（正常不会出现）按"免费"显示，绝不写成 0 金币
     assert '0 金币' not in texts.market_offer_line(
         {'index': 0, 'name': '基础包', 'count': 5, 'price': 0})
+
+
+# ---------------------------------------------------------------------------
+# 7. 每日节奏（api 层）：货架一天一个 slot、基础包一天一次
+# ---------------------------------------------------------------------------
+
+
+def test_shelf_slot_is_local_daily_key():
+    """货架 slot 键就是本地日期（不再是 15 分钟一档）。"""
+    _, _, market, _, _ = _game()
+    assert market.slot_key(T0) == 'daily#' + market.local_day(T0)
+    assert market.slot_key(T0 + 20 * 60 * 1000) == market.slot_key(T0)   # 20 分钟后同一档
+    assert market.slot_key(T0 + 24 * 3600 * 1000) != market.slot_key(T0)
+
+
+def test_stale_shelf_slot_rerolls_on_read(fake_economy):
+    """存档里的 slot 是"昨天"的 → 读一次就重 roll，并把 claimed 清空。"""
+    api, _, market, _, store = _game()
+    _seed('u1')
+    save = store.get_save('u1')
+    yesterday = market.local_midnight(T0) - 60 * 1000        # 昨天 23:59
+    save['market']['slot'] = market.slot_key(yesterday)
+    save['market']['claimed'] = [0, 1]
+    store.put_save('u1', save)
+    page = api.get_market('u1', T0)
+    assert page['ok'] is True and len(page['offers']) == 6
+    saved = store.get_save('u1')['market']
+    assert saved['slot'] == market.slot_key(T0)
+    assert saved['claimed'] == []                            # 新的一天，重新可买
+
+
+def test_free_base_pack_once_per_day(fake_economy):
+    """免费基础包一天只能领一次：第二次直接 ``cooldown``，不多给也不扣钱。"""
+    api, _, _, _, store = _game()
+    _seed('u1')
+    assert api.claim_base('u1')['ok'] is True
+    again = api.claim_base('u1')
+    assert again['ok'] is False
+    assert again['reason'] == 'cooldown'
+    assert store.get_save('u1')['packs']['base:1'] == 5
+    assert fake_economy.balances['u1'] == 1000
+    assert not fake_economy.deduct_calls()
+
+
+def test_free_base_pack_ready_again_after_local_midnight():
+    """昨天领过（``baseAt`` 落在昨天）→ 今天又能领。"""
+    api, _, market, _, store = _game()
+    _seed('u1')
+    save = store.get_save('u1')
+    save['market']['baseAt'] = market.local_midnight() - 3600 * 1000    # 昨天 23:00
+    store.put_save('u1', save)
+    result = api.claim_base('u1')
+    assert result['ok'] is True
+    assert store.get_save('u1')['packs']['base:1'] == 5
+
+
+def test_market_page_reports_daily_refresh_window(fake_economy):
+    """``/市场`` 的刷新时间由命令层改成"下一个本地 00:00"（api 层字段照旧兜底）。"""
+    from plugins.bcards100.handlers import commands
+
+    api, _, market, _, _ = _game()
+    _seed('u1')
+    fixed = commands._market_daily(api.get_market('u1', T0), T0)
+    assert fixed['refresh_at'] == market.next_midnight(T0)
+    assert fixed['slot'] == market.slot_key(T0)
+    assert fixed['base_available'] is True                  # baseAt=0 → 现在就能领

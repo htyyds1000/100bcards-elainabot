@@ -157,6 +157,28 @@ def _violation_text(violations) -> str:
         return str(violations)[:200]
 
 
+def _clamp(key: str, incoming: dict, authoritative: dict) -> dict:
+    """对"绝不可能是合法"的增量做硬钳制（实现在 ``game/clamp.py``）。
+
+    与 :func:`_validate` 的分工：``_validate`` 是**完整**校验，宽松模式下只记
+    warning、原样放行；这里的几条规则（卡包增量 / ``market.claimed`` /
+    ``goldClaimLevel`` / ``baseAt``）**strict 与宽松两种模式都执行** —— strict 模式
+    本来就会拒绝非法存档，这层只是兜底；宽松模式下它是"网页端改 localStorage
+    白拿卡包"的唯一一道闸。
+
+    任何异常都退化成"原样写回"，绝不能因为钳制 bug 卡死玩家的存档。
+    """
+    try:
+        from . import clamp as clamp_module
+        fixed, actions = clamp_module.clamp_illegal(key, incoming, authoritative)
+        if isinstance(fixed, dict):
+            return fixed
+        runtime.log.warning(f'存档钳制返回了意外的结果（{key}），本次按原样写回')
+    except Exception as error:
+        runtime.log.warning(f'存档钳制异常（{key}），本次按原样写回：{error}')
+    return incoming
+
+
 def _snapshot_baseline(key: str, save: dict) -> None:
     """把刚被接受的存档记成账本基线（S2 的下一次校验从这里切时间点）。"""
     try:
@@ -198,6 +220,8 @@ def put_state(openid, save, revision) -> tuple[bool, dict | None]:
         corrected = outcome.get('save')
         if not isinstance(corrected, dict):
             corrected = normalized
+        # ---- B 方案硬钳制：只削"绝不可能是合法"的增量（strict / 宽松都执行）----
+        corrected = _clamp(key, corrected, authoritative)
         corrected['updatedAt'] = _now_ms()  # 落库时间以服务端为准
         store.put_save(key, corrected)
         _write_revision(key, current + 1)

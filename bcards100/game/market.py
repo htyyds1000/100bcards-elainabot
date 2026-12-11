@@ -1,13 +1,16 @@
-"""市场（货架）系统：原版 100bcards 的"原版"变体（非广告版）1:1 移植。
+"""市场（货架）系统：原版 100bcards 的"原版"变体（非广告版）移植。
 
-对应原版 `analysis/game_original.js` 的 11534~11600 段与 11600~11690 的领取逻辑：
+对应原版 `analysis/game_original.js` 的 11534~11600 段与 11600~11690 的领取逻辑，
+唯一的规则改动是**刷新节奏**（其余数值与原版一致）：
 
-* 货架每 15 分钟（`SHELF_INTERVAL`）刷新一次，一次 6 个报价（`rollShelf`）；
+* 货架**每天 00:00（服务器本地时间）**刷新一次，一次 6 个报价（`roll_shelf`）；
+  槽位键就是本地日期（`'daily#2026-12-11'`），跨过零点即换货；
 * 每个 slot 内已领取的下标记在 `claimed` 里，同一 slot 不能重复领；
-* 等级里程碑（`goldNeed`）每到一个档位可免费领一次"黄金名人包"（`MARKET_FREE`）；
-* 基础包每 5 分钟（`BASE_CD`）可以领一次，一次给 5 张（`BASE_GIFT_N`）。
+* 等级里程碑（`gold_need`）每到一个档位可免费领一次"黄金名人包"（`MARKET_FREE`）；
+* 基础包**每天一次**（同一天领过就要等明天 00:00），一次给 5 张（`BASE_GIFT_N`）。
 
-时间一律以**毫秒时间戳**入参，方便测试固定 slot（原版用 `Date.now()`）。
+时间一律以**毫秒时间戳**入参，方便测试固定日期（原版用 `Date.now()`）。
+时区统一走 `time.localtime()`（服务器本地时区，中国时区没有夏令时）。
 
 公开 API：
 
@@ -22,20 +25,26 @@ claim_gold(save, now_ms) -> dict
 
 from __future__ import annotations
 
+import datetime
 import random
 import time
 
 from . import data, packs, rng as rngmod
 
-# ---------------------------------------------------------------- 货架常量（原版同名）
+# ---------------------------------------------------------------- 货架常量（数值与原版一致）
 
-SHELF_INTERVAL = 15 * 60 * 1000                 # 货架刷新间隔：15 分钟
+#: 一天的毫秒数。**只做兜底/展示用**：货架现在跟的是"本地日历零点"，不是固定间隔。
+DAY_MS = 24 * 60 * 60 * 1000
+#: 兼容层：``game.api`` 还按这个名字取"兜底刷新间隔"（真正的零点计算见 :func:`next_midnight`）。
+SHELF_INTERVAL = DAY_MS
 SHELF_WEIGHTS = [(30, 'normal'), (12, 'blue'), (6, 'purple'), (2, 'gold')]
 SHELF_TIER = {'normal': 0, 'blue': 1, 'purple': 2, 'gold': 3}
 
 BASE_GIFT = 'base:1'                            # 基础包
 BASE_GIFT_N = 5                                 # 一次领 5 个
-BASE_CD = 5 * 60 * 1000                         # 5 分钟冷却
+#: 兼容层：``game.api`` 用它算 ``base_available`` 的兜底值。真实判定是"同一天领过没有"
+#: （见 :func:`base_left`），不是固定 24 小时冷却。
+BASE_CD = DAY_MS
 MARKET_FREE = 'goldFamous:1'                    # 里程碑免费包
 
 DEFAULT_RNG = packs._DEFAULT_RNG      # 与 packs 共用同一个默认随机源
@@ -54,14 +63,46 @@ def _now(now_ms: int | None) -> int:
     return int(time.time() * 1000) if now_ms is None else int(now_ms)
 
 
-def shelf_slot(now: int) -> int:
-    """原版 `shelfSlot(now)`：当前是第几个 15 分钟货架。"""
-    return now // SHELF_INTERVAL
+# ---------------------------------------------------------------- 本地日期 / 零点工具
 
 
-def slot_key(now: int) -> str:
-    """原版 `slotKey(now)`：货架槽位的存档键（'15m#123'）。"""
-    return '15m#' + str(shelf_slot(now))
+def local_day(now_ms: int | None = None) -> str:
+    """毫秒时间戳 → **服务器本地时区**的日期字符串（``'2026-12-11'``）。
+
+    一天一个货架就靠它：同一天里不管什么时候读，key 都一样。
+    """
+    return time.strftime('%Y-%m-%d', time.localtime(_now(now_ms) / 1000.0))
+
+
+def local_midnight(now_ms: int | None = None) -> int:
+    """毫秒时间戳 → 本地时区"今天 00:00"的毫秒时间戳。"""
+    lt = time.localtime(_now(now_ms) / 1000.0)
+    return int(time.mktime((lt.tm_year, lt.tm_mon, lt.tm_mday,
+                            0, 0, 0, 0, 0, -1)) * 1000)
+
+
+def next_midnight(now_ms: int | None = None) -> int:
+    """毫秒时间戳 → 本地时区"下一个 00:00"的毫秒时间戳（**严格大于** ``now``）。
+
+    先把本地日期 +1 天再用 ``time.mktime`` 还原成时间戳，而不是简单加
+    ``DAY_MS``：这样即使将来部署到有夏令时的时区也不会漂移
+    （当前服务器是中国时区，没有夏令时）。
+    """
+    lt = time.localtime(_now(now_ms) / 1000.0)
+    tomorrow = datetime.date(lt.tm_year, lt.tm_mon, lt.tm_mday) + datetime.timedelta(days=1)
+    return int(time.mktime((tomorrow.year, tomorrow.month, tomorrow.day,
+                            0, 0, 0, 0, 0, -1)) * 1000)
+
+
+def ms_until_next_midnight(now_ms: int | None = None) -> int:
+    """距离下一个 00:00 还有多少毫秒（永远 > 0）。"""
+    now = _now(now_ms)
+    return max(0, next_midnight(now) - now)
+
+
+def slot_key(now: int | None = None) -> str:
+    """货架槽位的存档键：**一天一个**（``'daily#2026-12-11'``，本地日期）。"""
+    return 'daily#' + local_day(_now(now))
 
 
 _SHELF_KINDS: dict = {}
@@ -129,9 +170,11 @@ def _market_of(save: dict) -> dict:
 
 
 def market_state(save: dict, now_ms: int | None = None, rng=None) -> dict:
-    """原版 `marketState(now)`：当前货架状态（必要时现场刷新一次）。
+    """当前货架状态（必要时现场刷新一次）。
 
-    与原版一致：跨 slot 或报价数量不对时会 `restock`，并**原地写回** `save`。
+    与原版一致：跨 slot（= 跨过本地 00:00）或报价数量不对时会 `restock`，
+    并**原地写回** `save`。`claimed` 随 slot 一起清空，其它字段（黄金包里程碑、
+    基础包领取时间）**不动**。
     """
     now_ms = _now(now_ms)
     market = _market_of(save)
@@ -188,10 +231,34 @@ def gold_taken(save: dict, market: dict | None = None) -> bool:
     return _level_of(save) < gold_need(market)
 
 
+def base_claimed_today(market: dict, now_ms: int | None = None) -> bool:
+    """今天（本地时区）是不是已经领过免费基础包了。
+
+    判定只看"领取时刻落在哪个本地日期"，所以零点一过就自动重置。
+    """
+    at = market.get('baseAt') or 0
+    try:
+        at = float(at)
+    except (TypeError, ValueError):
+        return False
+    if at <= 0:
+        return False
+    return local_day(int(at)) == local_day(_now(now_ms))
+
+
 def base_left(save: dict, now_ms: int | None = None, market: dict | None = None) -> int:
-    """原版 `baseLeft(m)`：基础包还有多久能领（毫秒，0 = 现在就能领）。"""
+    """免费基础包还有多久能领（毫秒，0 = 现在就能领）。
+
+    每天 00:00（本地时区）重置：
+
+    * 今天还没领 → ``0``；
+    * 今天已经领过 → "距离下一个 00:00"的毫秒数（也就是明天的零点）。
+    """
     market = _market_of(save) if market is None else market
-    return max(0, (market.get('baseAt') or 0) + BASE_CD - _now(now_ms))
+    now = _now(now_ms)
+    if not base_claimed_today(market, now):
+        return 0
+    return ms_until_next_midnight(now)
 
 
 def free_count(save: dict, now_ms: int | None = None) -> int:
@@ -233,7 +300,7 @@ def claim_offer(save: dict, index: int, now_ms: int | None = None, rng=None) -> 
 
 
 def claim_base(save: dict, now_ms: int | None = None, rng=None) -> dict:
-    """领取基础包（5 分钟冷却，一次 5 张）。"""
+    """领取基础包（**每天一次**，一次 5 张；今天领过就要等明天 00:00）。"""
     now_ms = _now(now_ms)
     market = market_state(save, now_ms, rng)
     if base_left(save, now_ms, market):

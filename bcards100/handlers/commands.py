@@ -378,15 +378,43 @@ async def act_switch_pack(event, pack_key: str):
     await act_packs(event, page)
 
 
+def _market_daily(result: dict, now_ms: int | None = None) -> dict:
+    """把市场结果里的"刷新时间 / 基础包能不能领"换成**每天 00:00**（本地时间）口径。
+
+    ``game.api.get_market`` 里那两处仍是"固定间隔"的老算法（``SHELF_INTERVAL`` /
+    ``BASE_CD`` 兜底），而新规则跟的是本地日历零点，所以这里统一用
+    :mod:`game.market` 的 :func:`~game.market.next_midnight` /
+    :func:`~game.market.base_left` 重算一遍。
+    展示文案（倒计时、免费基础包状态）与键盘按钮都用这一份结果。
+    """
+    try:
+        from ..game import market as market_module
+
+        now = int(now_ms if now_ms is not None else time.time() * 1000)
+        result = dict(result)
+        result['refresh_at'] = market_module.next_midnight(now)
+        result['refresh_in'] = max(0, result['refresh_at'] - now)
+        result['slot'] = market_module.slot_key(now)
+        save = result.get('save') or {}
+        try:
+            left = int(market_module.base_left(save, now))
+        except Exception:
+            left = 0
+        result['base_left_ms'] = left
+        result['base_available'] = left <= 0
+        result['base_ready_at'] = market_module.next_midnight(now) if left > 0 else None
+        return result
+    except Exception:
+        runtime.log.warning('重算市场每日刷新时间失败，沿用 api 层的兜底值')
+        return result
+
+
 async def act_market(event):
-    """市场：15 分钟货架（报价要花金币买；基础包 / 黄金包照旧免费）。"""
-    result = await _run(api.get_market, _uid(event))
+    """市场：每天 00:00（本地时间）刷新的货架（报价要花金币买；基础包每天一次 / 黄金包免费）。"""
+    result = _market_daily(await _run(api.get_market, _uid(event)))
     refresh_text = None
-    refresh_at = result.get('refresh_at')
-    if runtime.config_get('gameplay.market_refresh_hint', True) and isinstance(refresh_at, (int, float)):
-        remain = max(0.0, float(refresh_at) - time.time() * 1000) / 1000.0
-        refresh_text = texts.MARKET_REFRESH.format(minutes=int(remain // 60),
-                                                   seconds=int(remain % 60))
+    if runtime.config_get('gameplay.market_refresh_hint', True):
+        refresh_text = texts.market_refresh_text(result.get('refresh_in'))
     if not result.get('ok'):
         lines = [texts.PENDING if result.get('reason') == 'pending' else texts.MARKET_EMPTY]
         image = await _notice(texts.MARKET_TITLE, lines)
@@ -475,7 +503,7 @@ def _free_pack_count(pack, count: int) -> int:
 async def _claim_result(event, result):
     """领取类动作的统一回复：领到卡 → 出卡面；领到卡包 → 出提示图；失败 → 说明原因。"""
     cards = result.get('cards') or []
-    market = await _run(api.get_market, _uid(event))
+    market = _market_daily(await _run(api.get_market, _uid(event)))
     if cards:
         best = await _decorated(event, _pick_best(cards))
         try:
@@ -1048,7 +1076,7 @@ async def cmd_packs(event, match):
     await act_packs(event, int(match.group(1) or 0))
 
 
-@handler(r'^/?(?:市场|market)$', name='市场', desc='15 分钟市场货架')
+@handler(r'^/?(?:市场|market)$', name='市场', desc='每天 00:00 刷新的市场货架')
 @_guard
 async def cmd_market(event, match):
     await act_market(event)

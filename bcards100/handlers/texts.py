@@ -54,9 +54,11 @@ PACK_NOT_OWNED = '🔒 你还没有这个卡包，先去市场领一个吧～'
 
 # ---- 市场 ----
 MARKET_TITLE = '🏪 市场货架'
-MARKET_HINT = ('每个货架 15 分钟换一批；货架上的报价要用金币买（价格按卡包档位算，'
+MARKET_HINT = ('货架每天 00:00 刷新一批；货架上的报价要用金币买（价格按卡包档位算，'
                '不按张数），免费渠道只有基础包与里程碑黄金包。')
-MARKET_REFRESH = '下次刷新：{minutes} 分 {seconds} 秒后'
+#: 货架倒计时：``{time}`` 是 ``01:23:45`` 形式的剩余时间（**别硬编码**，由
+#: :func:`market_refresh_text` 统一算）
+MARKET_REFRESH = '每天 00:00 刷新 · 今天 00:00 后刷新 · 距离刷新：{time}'
 MARKET_OFFER = '{index}. {name}（{count} 张）'
 #: 货架报价一行：``1. 稀有包 ×3 · 120 金币``
 MARKET_OFFER_LINE = '{index}. {name} · {price} 金币'
@@ -66,9 +68,12 @@ MARKET_OFFER_LINE_SOLD_COUNT = '{index}. {name} ×{count} · {sold}'
 #: 已经买下的报价显示这个词（不再是"已领取"）
 MARKET_SOLD = '已购买'
 #: 免费渠道（两处照旧免费，明确标出来与"要花金币的货架"分开）
-MARKET_FREE_BASE = '🎁 免费基础包 · 免费（5 分钟一次，一次 {count} 张）'
+MARKET_FREE_BASE = '🎁 免费基础包 · 免费（每天一次，给 {count} 张）'
 MARKET_FREE_GOLD = '🏅 黄金包 · 免费（{need} 级里程碑领一次）'
 MARKET_FREE_NOTE = '免费渠道：{base}　{gold}'
+#: 免费基础包今天的状态（每天 00:00 重置）
+MARKET_BASE_READY = '现在就能领'
+MARKET_BASE_DONE = '今天已领，明天 00:00 后可再领'
 #: 金币查询是框架「经济系统」插件的事，这里只给一句指路提示
 MARKET_BALANCE_HINT = '💰 点 /余额 查金币（需经济模块）'
 MARKET_NO_ECONOMY = '❌ 经济模块未加载，请联系管理员（货架报价暂时买不了，免费渠道不受影响）'
@@ -77,7 +82,7 @@ MARKET_BASE = '免费基础包'
 MARKET_GOLD = '等级黄金包'
 MARKET_EMPTY = '这一批已经领完了，等下次刷新吧。'
 MARKET_CLAIMED = '✔️ 这个货架的报价你已经买过了。'
-MARKET_BASE_COOLDOWN = '⏳ 基础包还在冷却，5 分钟后再来～'
+MARKET_BASE_COOLDOWN = '⏳ 今天的基础包已经领过了，明天 00:00 后可再领～'
 MARKET_GOLD_LEVEL = '🏅 黄金包要到 {need} 级才能领（每到一个等级里程碑一次）。'
 MARKET_GOT_PACK = '📦 领到 {name} ×{count} 个（免费），去 /抽卡 开掉吧！'
 #: 花金币买下货架报价（``{balance}`` 是买完之后的余额，属于操作结果回显）
@@ -235,7 +240,7 @@ HELP_TITLE = '📖 指令一览'
 HELP_LINES = [
     '/抽卡 开当前卡包',
     '/卡包 选择卡包',
-    '/市场 15 分钟货架（报价用金币买；免费基础包 / 黄金包）',
+    '/市场 每天 00:00 刷新的货架（报价用金币买；免费基础包每天一次 / 黄金包）',
     '/商店 金币买卡包',
     '/买 <卡包> [数量] 买卡包',
     '/拍卖 <编号> <起拍价> 上架自己的卡',
@@ -431,6 +436,28 @@ def market_offer_line(offer: dict) -> str:
         index=index, name=name, count=count, sold=TILE_FREE)
 
 
+def market_refresh_text(remain_ms) -> str:
+    """货架倒计时：``每天 00:00 刷新 · 今天 00:00 后刷新 · 距离刷新：01:23:45``。
+
+    ``remain_ms`` 是距离本地零点还有多少**毫秒**（负数/None 按 0 处理）。
+    """
+    try:
+        remain = max(0, int(remain_ms or 0)) // 1000
+    except (TypeError, ValueError):
+        remain = 0
+    hours, remain = divmod(remain, 3600)
+    minutes, seconds = divmod(remain, 60)
+    return MARKET_REFRESH.format(time=f'{hours:02d}:{minutes:02d}:{seconds:02d}')
+
+
+def market_base_state(result: dict) -> str:
+    """免费基础包今天的状态：``现在就能领`` / ``今天已领，明天 00:00 后可再领``。
+
+    ``result`` 里没有 ``base_available`` 时按"能领"展示（老调用方/降级路径）。
+    """
+    return MARKET_BASE_READY if result.get('base_available', True) else MARKET_BASE_DONE
+
+
 def market_free_line(result: dict) -> str:
     """免费渠道一行：两处免费包（基础包 / 里程碑黄金包）都明确标"免费"。"""
     count = 5
@@ -440,7 +467,7 @@ def market_free_line(result: dict) -> str:
         count = int(getattr(market_module, 'BASE_GIFT_N', count) or count)
     except Exception:
         pass
-    base = MARKET_FREE_BASE.format(count=count)
+    base = MARKET_FREE_BASE.format(count=count) + ' · ' + market_base_state(result)
     gold = MARKET_FREE_GOLD.format(need=int(result.get('gold_need') or 10))
     return MARKET_FREE_NOTE.format(base=base, gold=gold)
 
