@@ -183,7 +183,13 @@ def _snapshot_baseline(key: str, save: dict) -> None:
     """把刚被接受的存档记成账本基线（S2 的下一次校验从这里切时间点）。"""
     try:
         from . import ledger
-        ledger.snapshot_baseline(key, save)
+        # 基线时间点取"当前秒 + 1"：账本的时间戳是**秒级**的，若直接把这一秒当作
+        # 基线，那么"同一秒内记的账"（发放 → 立刻上传，线上很常见）会被下一次上传
+        # 再算一遍（``grants_since`` 是 ``ts >= since`` 的闭区间），于是同一份作弊档
+        # 在那一秒里连传几次能一次次多拿到发放量。往后推一秒正好切掉这一秒：
+        # 这一秒里的发放要么已经体现在刚接受的存档里（delta ≤ 0），要么本来就没进
+        # 存档（delta 还是 0），所以**不会误伤**任何合法增量。
+        ledger.snapshot_baseline(key, save, ts=int(time.time()) + 1)
     except Exception as error:
         runtime.log.warning(f'写账本基线失败（{key}）：{error}')
 

@@ -162,7 +162,17 @@ def _allowed_by_pack(uid: str):
 
 
 def _clamp_packs(uid: str, fixed: dict, stored: dict, actions: list) -> None:
-    """规则 ①：削掉"服务端没发过"的卡包增量（只削超出部分，减少一律不动）。"""
+    """规则 ①：削掉"服务端没发过"的卡包增量（只削超出部分，减少一律不动）。
+
+    TODO(S3)：**已知缺口** —— 网页端（``assets/web/index.html`` 的 ``claimGoldPack`` /
+    ``[data-base]`` / ``[data-claim]``）的"市场领取"是**纯客户端**行为：它只改
+    ``localStorage`` 再整份上传，服务端账本里**没有**这笔发放（网页没有对应的
+    HTTP 接口，``handlers/web.py`` 只有商店购买与抽卡租约的入口）。因此这类
+    "合法但没记账"的增量会被本条误削。等 S3 把网页领取改成服务端动作
+    （或在此处按"服务端可验证的领取节奏"给额度）之后再放开；
+    ``ledger.record_grant`` 在 ``game/api.py`` 上已经覆盖了**全部服务端入口**
+    （商店买包 / 货架购买 / 免费基础包 / 等级黄金包 / 礼物领取），没有漏记的。
+    """
     incoming_packs = fixed.get('packs')
     if not isinstance(incoming_packs, dict):
         return                       # 存档里压根没有 packs 段：没有可削的增量
