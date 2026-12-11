@@ -1,18 +1,18 @@
 """金币适配层：**只做框架 ``modules/economy`` 的适配**，不自带账本。
 
 为什么没有兜底账本
-------------------
+-----------------
 商店与拍卖都属于"经济系统"，钱必须只有一本账。因此在没有装/没启用
 ``modules/economy`` 的机器上，这两块功能**整体不可用**：调用方先
 :func:`available` / :func:`require` 判断，不可用就回一句
 「经济模块未加载，请联系管理员」，绝不自己另记一套余额 —— 否则同一台机器上
-会出现两本互不相认的账。
+会出现两本互不相认的账。本地**没有**任何降级实现、替身账本或模拟模块。
 
-取模块的方式（与框架内部一致）::
+取模块的方式（与插件作者的示例一致）::
 
-    _bot_manager_ref.module_manager.get('economy')
-    # 或
-    core.application.get_app().module_manager.get('economy')
+    from core.bot.manager import _bot_manager_ref
+
+    eco = _bot_manager_ref.module_manager.get('economy')
 
 对外接口（全部 ``async``，形态与框架模块一致；返回 ``dict`` 的动作带 ``balance``）::
 
@@ -24,6 +24,35 @@
     await transfer(appid, user_id, to_user_id, amount) -> dict
     default_appid() -> str                    # 后台任务（没有事件）用的 appid
 
+参数怎么传给真实模块
+-------------------
+真实模块（插件作者给的示例）签名是::
+
+    await eco.get_balance(appid, user_id)                              # -> int
+    await eco.add_coins(appid, user_id, amount, tx_type, detail=...)   # -> 新余额
+    await eco.deduct_coins(appid, user_id, amount, tx_type, detail=...)  # -> 新余额
+    await eco.transfer(appid, from_user_id, to_user_id, amount)
+
+**``tx_type`` 是第 4 个位置参数**，所以本层一律**按位置**传：本层对外参数
+``reason``（``shop_buy`` / ``market_buy`` / ``auction_bid`` / ``auction_refund`` /
+``auction_sold`` / ``gift_claim`` …）原样当作 ``tx_type`` 传下去，不做任何名字猜测。
+
+``detail`` 按示例用**关键字**传；只有一处兼容：先用 :func:`inspect.signature`
+看一眼真实方法签名里有没有 ``detail`` 形参，**没有就不传**（绝不猜
+``memo`` / ``note`` / ``reason`` 之类同义词去试探，也不做多路重试）。
+
+首次调用时会打什么日志（真机排查用）
+-----------------------------------
+每个动作在**进程内第一次**被调用时打一条 ``INFO``，把"解析到的方法 + 真实签名 +
+detail 怎么传"写清楚，例如::
+
+    经济模块调用绑定：deduct -> deduct_coins(appid, user_id, amount, tx_type, detail=None)；detail 按关键字传
+
+以下两种情况还会打一条 ``WARNING``（同样每种动作只打一次）::
+
+    经济模块 deduct_coins() 不接受 detail 参数，交易备注 'cn×1' 将不会传给框架模块
+    经济模块 deduct_coins() 的签名拿不到（C 扩展或装饰器），按位置参数调用且不传 detail
+
 异常
 ----
 * :class:`EconomyUnavailable` —— 没装/没启用经济模块，或模块缺对应方法；
@@ -33,30 +62,26 @@
 from __future__ import annotations
 
 import inspect
-import sys
+import logging
 
-#: 框架模块的形参名不一定和我们一样，按别名挑参数
-_ALIASES = {
-    'appid': ('appid', 'app_id', 'bot_id', 'bot'),
-    'user_id': ('user_id', 'userid', 'uid', 'user'),
-    'to_user_id': ('to_user_id', 'to_uid', 'target', 'target_id', 'receiver',
-                   'to_user', 'to', 'to_userid'),
-    'amount': ('amount', 'coins', 'value', 'delta', 'num', 'count'),
-    'type': ('type', 'reason', 'category', 'kind', 'source', 'change_type'),
-    'detail': ('detail', 'description', 'desc', 'note', 'remark', 'memo', 'extra'),
-}
+_logger = logging.getLogger(__name__)
 
-#: 每种动作在框架模块里可能的函数名（按顺序找第一个存在的）
+#: 每种动作对应的**真实方法名**（与插件作者的示例一一对应，不留备选名）
 _METHODS = {
-    'balance': ('get_balance', 'balance', 'get_coins', 'coins'),
-    'add': ('add_coins', 'add', 'add_balance', 'grant_coins', 'grant'),
-    'deduct': ('deduct_coins', 'deduct', 'sub_coins', 'spend_coins', 'spend'),
-    'transfer': ('transfer', 'transfer_coins', 'pay', 'pay_coins'),
+    'balance': 'get_balance',
+    'add': 'add_coins',
+    'deduct': 'deduct_coins',
+    'transfer': 'transfer',
 }
 
 #: 判断"底层异常是不是余额不足"的关键词（不同模块的错误类/文案都不一样）
 _INSUFFICIENT_HINTS = ('insufficient', 'not enough', 'no enough', '余额不足',
                        '不足', 'insufficientbalance')
+
+#: 已经打过日志的动作（每种动作只打一次，避免刷屏）
+_LOGGED_BIND: set[str] = set()
+_LOGGED_NO_DETAIL: set[str] = set()
+_LOGGED_NO_SIGNATURE: set[str] = set()
 
 
 class EconomyUnavailable(RuntimeError):
@@ -80,31 +105,19 @@ class InsufficientCoins(RuntimeError):
 
 
 def _framework_ref():
-    """框架运行时对象（BotManager / Application）；框架外返回 ``None``。
+    """框架运行时对象（``core.bot.manager._bot_manager_ref``）；框架外返回 ``None``。
 
-    先从 ``sys.modules`` 取（框架进程里这两个模块一定已经导入，而且不会触发额外
-    的导入副作用）；都没导入过时才按文档里的方式真去 import 一次。
-    """
-    module = sys.modules.get('core.bot.manager')
-    ref = getattr(module, '_bot_manager_ref', None) if module is not None else None
-    if ref is not None:
-        return ref
-    app_module = sys.modules.get('core.application')
-    if app_module is not None:
-        try:
-            return app_module.get_app()
-        except Exception:  # pragma: no cover - 框架内部异常不该影响金币
-            return None
-    try:
+    取法与插件作者的示例完全一致：::
+
         from core.bot.manager import _bot_manager_ref
 
-        if _bot_manager_ref is not None:
-            return _bot_manager_ref
-        from core.application import get_app
-
-        return get_app()
-    except Exception:
+    没有框架（或机器人还没启动）时这里是 ``None`` —— 那就是"经济模块不可用"。
+    """
+    try:
+        from core.bot.manager import _bot_manager_ref
+    except Exception:            # 框架不在（本地脚本/单测）：就是没有运行时对象
         return None
+    return _bot_manager_ref
 
 
 def module_object():
@@ -118,7 +131,7 @@ def module_object():
         return None
     try:
         return getter('economy')
-    except Exception:  # pragma: no cover - 框架内部异常
+    except Exception:                      # 框架内部异常不该把插件带崩
         return None
 
 
@@ -136,50 +149,140 @@ def require():
     return eco
 
 
-# ---------------------------------------------------------------------------
-# 调用适配
-# ---------------------------------------------------------------------------
-
-
 def _method(kind: str):
-    """取框架模块里对应动作的函数；没有就抛 :class:`EconomyUnavailable`。"""
-    eco = require()
-    for name in _METHODS[kind]:
-        fn = getattr(eco, name, None)
-        if callable(fn):
-            return fn
-    raise EconomyUnavailable(f'经济模块没有 {" / ".join(_METHODS[kind])} 方法')
+    """取框架模块里对应动作的方法；没有就抛 :class:`EconomyUnavailable`。"""
+    name = _METHODS[kind]
+    fn = getattr(require(), name, None)
+    if not callable(fn):
+        raise EconomyUnavailable(f'经济模块缺少 {name}() 方法（{kind} 需要它）')
+    return fn
 
 
-def _adapt_call(fn, values: dict):
-    """按目标函数签名挑参数后调用（形参名不认识时宁可少传也不传错）。"""
+# ---------------------------------------------------------------------------
+# 构造调用参数（纯函数：不碰任何模块，单测直接断言这里的输出）
+# ---------------------------------------------------------------------------
+
+
+def _balance_args(appid, user_id):
+    """``get_balance(appid, user_id)`` 的调用参数：两个位置参数。"""
+    return (appid, user_id), {}
+
+
+def _tx_args(appid, user_id, amount, tx_type, detail='', accept_detail=True):
+    """``add_coins`` / ``deduct_coins`` 的调用参数。
+
+    前 4 个**位置**参数固定是 ``(appid, user_id, amount, tx_type)``；``detail``
+    按示例用**关键字**传，只有真实实现确实有 ``detail`` 形参时才带上
+    （``accept_detail=False`` 表示不带）。
+    """
+    args = (appid, user_id, amount, tx_type)
+    kwargs = {'detail': detail} if (accept_detail and detail) else {}
+    return args, kwargs
+
+
+def _transfer_args(appid, from_user_id, to_user_id, amount):
+    """``transfer(appid, from_user_id, to_user_id, amount)`` 的调用参数。"""
+    return (appid, from_user_id, to_user_id, amount), {}
+
+
+def _accepts_detail(fn):
+    """``fn`` 的真实签名里有没有 ``detail`` 形参：``True`` / ``False`` / ``None``。
+
+    只做这一件判断，不猜 ``memo`` / ``note`` / ``reason`` 之类同义词。取不到签名
+    （C 扩展或奇怪装饰器）返回 ``None``，调用方据此**不传** detail —— 宁可少一个
+    交易备注，也不要在扣款路径上抛 ``TypeError``。
+    """
     try:
         params = inspect.signature(fn).parameters
     except (TypeError, ValueError):
-        return fn(**values)
-    if not params:
-        return fn()
-    if any(param.kind is param.VAR_KEYWORD for param in params.values()):
-        return fn(**values)
-    kwargs = {}
-    allowed = (inspect.Parameter.POSITIONAL_OR_KEYWORD, inspect.Parameter.KEYWORD_ONLY)
-    for name, param in params.items():
-        if param.kind not in allowed:
-            continue
-        for key, aliases in _ALIASES.items():
-            if key in values and name in aliases:
-                kwargs[name] = values[key]
-                break
-    return fn(**kwargs)
+        return None
+    param = params.get('detail')
+    if param is None:
+        return False
+    return param.kind in (inspect.Parameter.POSITIONAL_OR_KEYWORD,
+                          inspect.Parameter.KEYWORD_ONLY)
 
 
-async def _call(kind: str, values: dict):
-    """调框架模块（同步函数/协程都行），返回值原样给调用方。"""
-    fn = _method(kind)
-    raw = _adapt_call(fn, values)
+def _signature_text(fn) -> str:
+    """真实签名的可读文本（日志用）；取不到就说明原因。"""
+    try:
+        return f'{_fn_label(fn)}{inspect.signature(fn)}'
+    except (TypeError, ValueError):
+        return f'{_fn_label(fn)}(签名不可用)'
+
+
+def _fn_label(fn) -> str:
+    """方法名（日志/异常信息用）。"""
+    return getattr(fn, '__name__', None) or type(fn).__name__
+
+
+def _log_binding(kind: str, fn, args, kwargs, accept_detail) -> None:
+    """每个动作**首次**调用时打一条 INFO：解析到哪个方法、真实签名、这次怎么传参。"""
+    if kind not in _LOGGED_BIND:
+        _LOGGED_BIND.add(kind)
+        _logger.info('经济模块调用绑定：%s -> %s；按位置传 %d 个参数，关键字 %s',
+                     kind, _signature_text(fn), len(args),
+                     ', '.join(kwargs) or '无')
+    if accept_detail is None and kind not in _LOGGED_NO_SIGNATURE:
+        _LOGGED_NO_SIGNATURE.add(kind)
+        _logger.warning('经济模块 %s() 的签名拿不到（C 扩展或装饰器），'
+                        '按位置参数调用且不传 detail', _fn_label(fn))
+
+
+def _warn_detail_dropped(kind: str, fn, detail) -> None:
+    """真实实现不认 detail 时提醒一次：备注不会进框架模块的流水。"""
+    if kind in _LOGGED_NO_DETAIL:
+        return
+    _LOGGED_NO_DETAIL.add(kind)
+    _logger.warning('经济模块 %s() 不接受 detail 参数，交易备注 %r 将不会传给框架模块',
+                    _fn_label(fn), detail)
+
+
+async def _invoke(fn, args, kwargs):
+    """调真实方法（同步函数/协程都行），返回值原样给调用方。"""
+    raw = fn(*args, **kwargs)
     if hasattr(raw, '__await__'):
         raw = await raw
     return raw
+
+
+# ---------------------------------------------------------------------------
+# 三个调用入口（唯一碰真实模块的地方）
+# ---------------------------------------------------------------------------
+
+
+async def _call_balance(appid, user_id):
+    """``get_balance(appid, user_id)``。"""
+    fn = _method('balance')
+    args, kwargs = _balance_args(appid, user_id)
+    _log_binding('balance', fn, args, kwargs, _accepts_detail(fn))
+    return await _invoke(fn, args, kwargs)
+
+
+async def _call_tx(kind: str, appid, user_id, amount, tx_type, detail=''):
+    """``add_coins`` / ``deduct_coins``：``(appid, user_id, amount, tx_type)`` + 可选 detail。"""
+    fn = _method(kind)
+    accept_detail = _accepts_detail(fn)
+    sends_detail = bool(detail) and accept_detail is True
+    args, kwargs = _tx_args(appid, user_id, amount, tx_type,
+                            detail=str(detail or ''), accept_detail=sends_detail)
+    _log_binding(kind, fn, args, kwargs, accept_detail)
+    if detail and not sends_detail:
+        _warn_detail_dropped(kind, fn, detail)
+    return await _invoke(fn, args, kwargs)
+
+
+async def _call_transfer(appid, from_user_id, to_user_id, amount):
+    """``transfer(appid, from_user_id, to_user_id, amount)``。"""
+    fn = _method('transfer')
+    args, kwargs = _transfer_args(appid, from_user_id, to_user_id, amount)
+    _log_binding('transfer', fn, args, kwargs, _accepts_detail(fn))
+    return await _invoke(fn, args, kwargs)
+
+
+# ---------------------------------------------------------------------------
+# 返回值 / 异常处理
+# ---------------------------------------------------------------------------
 
 
 def _as_int(value, default=None):
@@ -273,22 +376,24 @@ def default_appid() -> str:
 
 async def get_balance(appid, user_id) -> int:
     """查余额（金币）。没有经济模块时抛 :class:`EconomyUnavailable`。"""
-    payload = await _call('balance', {'appid': _appid(appid), 'user_id': _uid(user_id)})
+    payload = await _call_balance(_appid(appid), _uid(user_id))
     value = _balance_of(payload)
     return max(0, value) if value is not None else 0
 
 
 async def add(appid, user_id, amount, reason: str = '', detail: str = '') -> dict:
-    """加币（拍卖成交、退款等）。金额必须非负。"""
+    """加币（拍卖成交、退款等）。金额必须非负。
+
+    这里的 ``reason`` 就是真实模块的 ``tx_type``（交易类型），按**第 4 个位置
+    参数**传给 ``add_coins(appid, user_id, amount, tx_type)``。
+    """
     amount = max(0, _as_int(amount, 0) or 0)
     uid = _uid(user_id)
     if amount == 0:
         return {'ok': True, 'amount': 0, 'user_id': uid,
                 'balance': await _safe_balance(appid, uid)}
-    payload = await _call('add', {
-        'appid': _appid(appid), 'user_id': uid, 'amount': amount,
-        'type': str(reason or 'plugin'), 'detail': str(detail or ''),
-    })
+    payload = await _call_tx('add', _appid(appid), uid, amount,
+                             str(reason or 'plugin'), detail)
     if _rejected(payload):
         raise EconomyUnavailable('经济模块拒绝了加币请求（add_coins 返回失败）')
     balance = _balance_of(payload)
@@ -297,17 +402,19 @@ async def add(appid, user_id, amount, reason: str = '', detail: str = '') -> dic
 
 
 async def deduct(appid, user_id, amount, reason: str = '', detail: str = '') -> dict:
-    """扣币；余额不足抛 :class:`InsufficientCoins`，没有经济模块抛 :class:`EconomyUnavailable`。"""
+    """扣币；余额不足抛 :class:`InsufficientCoins`，没有经济模块抛 :class:`EconomyUnavailable`。
+
+    ``reason``（``shop_buy`` / ``market_buy`` / ``auction_bid`` …）就是真实模块的
+    ``tx_type``，按**第 4 个位置参数**传给 ``deduct_coins(appid, user_id, amount, tx_type)``。
+    """
     amount = max(0, _as_int(amount, 0) or 0)
     uid = _uid(user_id)
     if amount == 0:
         return {'ok': True, 'amount': 0, 'user_id': uid,
                 'balance': await _safe_balance(appid, uid)}
     try:
-        payload = await _call('deduct', {
-            'appid': _appid(appid), 'user_id': uid, 'amount': amount,
-            'type': str(reason or 'plugin'), 'detail': str(detail or ''),
-        })
+        payload = await _call_tx('deduct', _appid(appid), uid, amount,
+                                 str(reason or 'plugin'), detail)
     except (EconomyUnavailable, InsufficientCoins):
         raise
     except Exception as error:
@@ -330,10 +437,7 @@ async def transfer(appid, user_id, to_user_id, amount) -> dict:
     if source == target:
         raise ValueError('transfer() 不能转给自己')
     try:
-        payload = await _call('transfer', {
-            'appid': _appid(appid), 'user_id': source, 'to_user_id': target,
-            'amount': amount, 'type': 'transfer', 'detail': '',
-        })
+        payload = await _call_transfer(_appid(appid), source, target, amount)
     except (EconomyUnavailable, InsufficientCoins):
         raise
     except Exception as error:
