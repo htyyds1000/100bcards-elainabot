@@ -232,7 +232,15 @@ python3 plugins/bcards100/tools/dev_run.py --uid dev-share --data-dir /tmp/devru
    没有改 `handlers/interactions.py`（不在本轮可改范围）。如果以后想把按钮统一回
    `interactions.py`，把 `on_binder_interaction` 里的四个分支搬过去即可，
    data 格式已经固定为 `bc:<动作>:<参数…>`。
-3. **测试隔离的一个既有坑**（与本轮改动无关，改动前已如此）：`main.py` 导入时会把
+3. **网页端三处「隐藏」已改成「构建期真删」**：`aboutButton` / `dataButton` /
+   `marketButton` 现在是 `tools/build_site.py` 在合成时从原版页面源码里切掉的（连同
+   引用它们的那几行 JS），不再是 bridge 用 `display:none!important` 藏起来——
+   所以在开发者工具里也翻不出来。旧的 `tests/test_web_auth.py::test_site_page_hides_about_and_data_entries`
+   与 `tests/test_web_shop.py::test_bridge_hides_native_market_and_links_shop` 断言的正是
+   "CSS 隐藏 + 节点还在"，与现在的口径相反（测试文件不在本轮可改范围），需要改成
+   "页面里查不到这三个 id"。详见下面第 8 节。
+
+4. **测试隔离的一个既有坑**（与本轮改动无关，改动前已如此）：`main.py` 导入时会把
    `plugins.bcards100.*` 从 `sys.modules` 里清掉重新导入；如果**收集阶段**已经有别的
    用例导入过 `plugins.bcards100.handlers`（如 `test_web_panel.py` 顶部的 import），
    handler 注册表里会同时有"旧模块 / 新模块"两批，`tools/dev_run.py` 取第一个时可能
@@ -241,3 +249,51 @@ python3 plugins/bcards100/tools/dev_run.py --uid dev-share --data-dir /tmp/devru
    （单跑该文件则通过）。`tests/test_features.py` 里的 `_keep_only_live_handlers()`
    就是绕过它的写法；若要彻底修好，把同样这段逻辑放进 `tests/conftest.py` 的
    `dev_run` 夹具即可。
+
+## 8. 网页端：三个原版入口「真删 + 市场改成每天 00:00」
+
+**口径变了**：`#aboutButton`（说明）、`#dataButton`（存档数据）、`#marketButton`（市场）
+这三个入口以前是 `assets/web/bridge.js` 用 CSS `display:none!important` + 把节点搬进隐藏
+容器藏起来的——用户按 F12 就能翻出来、删掉那行 style 就能点。现在改成**构建期从页面
+源码里彻底删除**（`tools/build_site.py`），DOM 里根本没有这些节点。
+
+| | 改之前 | 现在 |
+| --- | --- | --- |
+| 元素 | 原版页面里有，bridge 运行时藏 | **合成时切掉**（`_remove_element` 按 `id=` 定位、配对同名标签整段删除） |
+| 引用它们的 JS | 照旧跑（照着隐藏的按钮改 innerHTML / 加角标） | 引用点逐条删掉（见 `PATCHES`），删完的页面里这三个 id 出现 **0 次** |
+| 兜底 | `injectHideStyle()` / `parkEntries()` | `hideNativeEntries()` 只剩"重画自己的浮层"，幂等 no-op |
+| 市场刷新 | 每 15 分钟一批货；免费基础包 5 分钟冷却 | **每天 00:00（本地时区）一批货；基础包每天一次**，与后端 `game/market.py` 同规则 |
+
+要点：
+
+* 元素删除是**幂等**的（元素不在就跳过），补丁也是（原文不在而替换文本已在 → 视为已打）；
+  重复跑 `build_site.py` 结果字节级一致。
+* 补丁全部走 `build_site.py` 里的 `PATCHES = [(为什么, 原文, 替换), …]`，不手改 7MB 的
+  `assets/web/index.html`；原文必须逐字节等于原版页面里的片段，匹配不到就**构建失败**
+  （宁可失败，也不要发布一页白屏）。
+* 删除函数后剩下的**裸调用**是这种改动最阴的坑：`paintAboutButton();` 少删一行就是
+  `ReferenceError` → 整页白屏。`build_site.py` 因此有两条构建期自检：
+  ① 三个 id 必须 0 次、且不允许残留 `byId('…').xxx` 裸解引用；② 被删函数
+  （`REMOVED_SYMBOLS`）不允许还有任何引用。另外每段内联 `<script>` 都过一遍
+  `node --check`（没装 node 时只警告）。
+* 市场口径按**本地时区零点**算（`localMidnight` / `nextMidnight` 用 `setHours(0,0,0,0)`
+  与 `setDate(+1)`，不能用 `now - now % 86400000`，那是 UTC 零点）；货架 slot 键改成
+  `'daily#YYYY-MM-DD'`，与后端 `game/market.slot_key()` 完全一致，否则网页和后端会
+  各换各的货、互相把对方刚摇出来的报价冲掉；免费基础包用 `baseAt` 落在哪个本地日期
+  来判定"今天领过没有"（同后端 `base_claimed_today` / `base_left`）。
+* 市场入口删掉后市场页不再可达（商店走 `shop.html`，由 bridge 自绘导航的第 4 个入口进），
+  但市场代码仍在页面里：`updateMarketDot()` 保留 `marketState()`（跨天时换货 + `storeSave`），
+  `showMarket()` 保留但不再绑定按钮。
+
+验收（必须逐条通过）：
+
+```bash
+cd /home/dsh/100cards/elainabot/plugins/bcards100
+python3 tools/build_site.py /home/dsh/100cards/original_100bcards/original/index.html
+grep -c 'aboutButton\|dataButton\|marketButton' assets/web/index.html      # 期望 0
+grep -c '15 \* 60 \* 1000\|每 15 分钟' assets/web/index.html               # 期望 0
+grep -c '每天 00:00' assets/web/index.html                                 # 期望 ≥1
+grep -c 'bcards:inline-bridge' assets/web/index.html                       # 期望 1
+grep -c 'bcards-dock' assets/web/index.html                                # 期望 ≥1
+grep -c 'shop.html' assets/web/index.html                                  # 期望 ≥1
+```

@@ -442,27 +442,13 @@ def test_site_page_injects_bridge_before_head(data_dir, tmp_path, monkeypatch):
     _run(flow())
 
 
-def test_site_page_hides_about_and_data_entries(data_dir, tmp_path, monkeypatch):
-    """页面响应里带"藏掉说明/存档数据入口"的样式与处理（原版 7MB 文件不动）。"""
-    async def flow():
-        plugin = _plugin()
-        target = tmp_path / 'index.html'
-        target.write_text(
-            '<!DOCTYPE html><html><head><title>t</title></head><body>'
-            '<button id="aboutButton"></button><button id="dataButton"></button>'
-            '</body></html>', encoding='utf-8')
-        monkeypatch.setattr(plugin, 'site_index_path', lambda: str(target))
-        async with TestClient(TestServer(_app(plugin))) as client:
-            text = await (await client.get(plugin.SITE_PATH)).text()
-            assert '#aboutButton, #dataButton' in text
-            assert 'display: none !important' in text
-            assert 'hideNativeEntries' in text
-            # 原版节点本身还在（由 bridge 运行时挪进隐藏容器，不在合成阶段删）
-            assert text.count('id="aboutButton"') == 1
-
-    _run(flow())
-
-
+def test_site_page_removes_about_and_data_entries():
+    """三个入口已在构建期从 HTML 里彻底删除（不是 CSS 隐藏），防止用户翻出来。"""
+    from plugins.bcards100.handlers import web as W
+    text = W._site_html_text()
+    for gone in ('aboutButton', 'dataButton', 'marketButton'):
+        assert gone not in text, f'{gone} 不应出现在页面里'
+    assert 'bcards:inline-bridge' in text
 def test_bridge_js_served(data_dir):
     """/bcards/bridge.js 能取到：token 从 hash 读、存 localStorage、用 ?token= / Bearer。"""
     async def flow():

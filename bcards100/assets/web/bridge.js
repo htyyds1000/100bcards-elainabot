@@ -8,8 +8,10 @@
   var API = API_BASE + '/api/ext/bcards100', STATE_URL = API + '/state'; var WHOAMI_URL = API + '/login/whoami'; var SITE_URL = String(window.BCARDS_SITE_URL || '').replace(/\/+$/, '');
   var QLOGO_APPID = String(window.BCARDS_QLOGO_APPID || '').replace(/[^0-9]/g, '') || '102000590'; var QLOGO_BASE = 'https://q.qlogo.cn/qqapp/' + QLOGO_APPID + '/';
   var FLUSH_DELAY = 500; var FONT = '-apple-system,BlinkMacSystemFont,"PingFang SC","Microsoft YaHei",sans-serif';
-  var HINT_ID = '__bcards_hint', HIDE_ID = '__bcards_hide_entries', PARK_ID = '__bcards_parked_entries'; var AVATAR_ID = '__bcards_avatar'; var HIDE_IDS = ['aboutButton', 'dataButton', 'marketButton'];
-  var HIDE_CSS = '#aboutButton, #dataButton, #marketButton, #sharedDock .entry[data-entry="data"] { display: none !important; }'; var DOT_COLORS = { ok: '#39d98a', busy: '#f5c542', fail: '#ef5350' };
+  // 原版的三个入口（说明 / 存档数据 / 市场）已经在构建期（tools/build_site.py）从页面源码里**真删**了，
+  // 所以这里不再需要 CSS 隐藏或把节点搬进隐藏容器：DOM 里没有它们，开发者工具也翻不出来。
+  var HINT_ID = '__bcards_hint'; var AVATAR_ID = '__bcards_avatar';
+  var DOT_COLORS = { ok: '#39d98a', busy: '#f5c542', fail: '#ef5350' };
   var BAR_CSS = 'position:fixed;left:0;right:0;top:0;z-index:2147483647;background:#c62828;color:#fff;font:13px/1.5 -apple-system,system-ui,sans-serif;padding:10px 12px;white-space:pre-wrap;word-break:break-all';
   var DOT_CSS = 'position:fixed;right:12px;bottom:12px;width:10px;height:10px;border-radius:50%;z-index:2147483100;pointer-events:none;visibility:visible;box-shadow:0 0 0 2px rgba(0,0,0,.45)';
   var TOAST_CSS = 'position:fixed;left:50%;bottom:28px;transform:translateX(-50%);z-index:2147483200;max-width:78%;padding:10px 16px;border-radius:10px;background:#1d1d2b;color:#f0eef7;border:1px solid #33334d;visibility:visible;font:14px/1.5 ' + FONT + ';';
@@ -69,15 +71,9 @@
         b.type = 'button'; b.setAttribute('data-target', item[0]); b.innerHTML = '<i>' + item[2] + '</i><span>' + item[1] + '</span>'; if (index === 0) b.className = 'on';
         b.addEventListener('click', function () { if (item[0].charAt(0) === '@') { try { window.location.href = SHOP_PAGE; } catch (e) { /* 忽略 */ } return;
           } var target = document.getElementById(item[0]); if (target && typeof target.click === 'function') target.click(); Array.prototype.forEach.call(bar.children, function (c) { c.className = ''; });
-          b.className = 'on'; }); bar.appendChild(b); }); (document.body || document.documentElement).appendChild(bar); } catch (e) { /* 忽略 */ } } function injectHideStyle() {
-    if (document.getElementById(HIDE_ID)) return;
-    try { var n = document.createElement('style'); n.id = HIDE_ID; n.appendChild(document.createTextNode(HIDE_CSS)); (document.head || document.documentElement).appendChild(n); } catch (e) { /* 忽略 */ }
-  } function parkEntries() { var park = document.getElementById(PARK_ID) || null; HIDE_IDS.forEach(function (id) { var node = document.getElementById(id);
-      if (!node) return;
-      try { node.style.setProperty('display', 'none', 'important'); node.setAttribute('aria-hidden', 'true'); } catch (e) { /* 忽略 */ }
-      if (!park) { park = el('div', 'display:none !important;'); park.id = PARK_ID; park.setAttribute('aria-hidden', 'true'); mount(park); if (!park.parentNode) park = null; }
-      if (park && node.parentNode !== park) { try { park.appendChild(node); } catch (e2) { /* 忽略 */ } } }); }
-  function repaintNative() { injectFitStyle(); injectHideStyle(); injectMobileDock(); parkEntries(); dropBootHint(); }
+          b.className = 'on'; }); bar.appendChild(b); }); (document.body || document.documentElement).appendChild(bar); } catch (e) { /* 忽略 */ } }
+  function repaintNative() { injectFitStyle(); injectMobileDock(); dropBootHint(); }
+  // 兼容旧调用点：入口已经在构建期删掉，这里只剩"重画一次自己的浮层"，幂等、纯 no-op。
   function hideNativeEntries() { repaintNative(); [0, 300, 1000, 2500].forEach(function (ms) { setTimeout(repaintNative, ms); }); }
   // ---- 纯静态提示层（无按钮无轮询）：整页 visibility:hidden 挡住原版交互，提示层自己 visible !important；
   function freezeNode(node) { var style = node && node.style; if (!style) return;

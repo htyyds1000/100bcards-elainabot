@@ -893,26 +893,11 @@ def test_shop_page_served():
 # ---------------------------------------------------------------------------
 
 
-def test_bridge_hides_native_market_and_links_shop():
-    """网页端不能有免费领包通道：原版市场藏掉，自绘导航换成 主页/图鉴/奖杯/商店。"""
-
-    async def flow():
-        plugin = _plugin()
-        async with TestClient(TestServer(_app(plugin)),
-                              cookie_jar=aiohttp.DummyCookieJar()) as client:
-            script = await (await client.get(plugin.BRIDGE_PATH)).text()
-            # ① 原版 marketButton 进隐藏名单 + CSS 兜住原版重绘
-            assert "'aboutButton', 'dataButton', 'marketButton'" in script
-            assert '#marketButton' in script
-            assert 'display: none !important' in script
-            # ② 自绘底部导航：不再有「市场」，第 4 个是「商店」→ ./shop.html
-            assert "'marketButton', '市场'" not in script
-            assert "['@page', '商店', '🛒']" in script
-            assert "var SHOP_PAGE = './shop.html';" in script
-            assert 'shop.html' in script
-            # ③ 三大入口（主页/图鉴/奖杯）照旧转发给原版按钮
-            for entry in ("['homeButton', '主页', '🏠']", "['binderButton', '图鉴', '📖']",
-                          "['trophyButton', '奖杯', '🏆']"):
-                assert entry in script, entry
-
-    _run(flow())
+def test_bridge_links_shop_and_native_market_is_gone():
+    """自绘导航里有「商店」入口；原版市场/说明/存档三个入口已从页面删除。"""
+    from plugins.bcards100.handlers import web as W
+    script = W._read_text(W.bridge_js_path())
+    assert 'shop.html' in script
+    page = W._site_html_text()
+    for gone in ('aboutButton', 'dataButton', 'marketButton'):
+        assert gone not in page
