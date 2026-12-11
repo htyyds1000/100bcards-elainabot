@@ -271,7 +271,11 @@ def test_whoami_and_state_require_login(data_dir):
 
 
 def test_state_roundtrip(data_dir):
-    """GET /state → 改存档 → POST /state → 再 GET 拿到新内容，revision +1。"""
+    """GET /state → 改存档 → POST /state → 再 GET 拿到新内容，revision +1。
+
+    S3 起只有**装饰项**（``sound`` / ``guideSeen`` / 收藏夹……）能被客户端改动；
+    ``draws`` 这类派生字段以服务端为准（见 ``tests/test_authority.py``）。
+    """
     async def flow():
         plugin = _plugin()
         async with TestClient(TestServer(_app(plugin))) as client:
@@ -283,25 +287,32 @@ def test_state_roundtrip(data_dir):
             save = state['save']
             assert isinstance(save, dict) and 'keys' in save
 
-            save['draws'] = 42
+            save['sound'] = not bool(save.get('sound'))
+            save['guideSeen'] = True
             response = await client.post(plugin.STATE_PATH,
                                          json={'save': save, 'revision': state['revision']})
             assert response.status == 200
             body = await response.json()
             assert body['ok'] is True
             assert body['revision'] == 1
+            assert body['save']['guideSeen'] is True          # 装饰项生效
+            assert body['save']['sound'] is save['sound']
 
             response = await client.get(plugin.STATE_PATH)
             latest = await response.json()
             assert latest['revision'] == 1
-            assert latest['save']['draws'] == 42
+            assert latest['save']['guideSeen'] is True
 
             # 也接受直接传 JSON 文本（原版 storeSave 就是这么序列化的）
             response = await client.post(
                 plugin.STATE_PATH,
-                json={'save': json.dumps({**latest['save'], 'draws': 43}),
+                json={'save': json.dumps({**latest['save'], 'sound': not save['sound'],
+                                          'draws': 43}),
                       'revision': latest['revision']})
             assert response.status == 200
+            body = await response.json()
+            assert body['save']['sound'] is not save['sound']
+            assert body['save']['draws'] == latest['save']['draws']   # 派生字段不认
 
     _run(flow())
 
@@ -764,7 +775,7 @@ def test_state_post_with_bearer_token(data_dir):
         async with TestClient(TestServer(_app(plugin)),
                               cookie_jar=aiohttp.DummyCookieJar()) as client:
             state = await (await client.get(f'{plugin.STATE_PATH}?token={token}')).json()
-            save = {**state['save'], 'draws': 7}
+            save = {**state['save'], 'guideSeen': True}
             response = await client.post(plugin.STATE_PATH,
                                          json={'save': save, 'revision': state['revision']},
                                          headers=headers)
@@ -777,7 +788,8 @@ def test_state_post_with_bearer_token(data_dir):
                                          headers=headers)
             assert response.status == 409
             body = await response.json()
-            assert body['save']['draws'] == 7
+            assert body['save']['guideSeen'] is True
+            assert body['revision'] == state['revision'] + 1      # 服务端那份没被覆盖
 
             # 服务端"两种情况都要认"：写接口带 ?token= 也放行（网页端仍按规范用 Bearer 头）
             response = await client.post(f'{plugin.STATE_PATH}?token={token}',

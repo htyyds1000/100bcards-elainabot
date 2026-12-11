@@ -25,13 +25,19 @@
 4. **把网页端市场节奏改成「每天 00:00 刷新」**（与后端 ``game/market.py`` 一致：
    按**本地时区**零点换货、免费基础包每天一次），连带把说明文案里的
    「每 15 分钟」改成「每天 00:00」。同样走 ``PATCHES``。
-5. **网页端「分享」改成「转移」语义**：原版点分享只把卡画成图片 + 生成礼物码，
-   存档一点不动（同一张卡能被无限复制出去）。这里在分享成功之后把这张卡从存档里
-   **移出**（`save.keys` 删 `id:age`，连带清 `cardWishes` / `nameOverrides` /
-   `pastLives` / `favorites`），再调原版 `storeSave()` 触发一次写入——bridge 的
-   防抖上传会把它同步到服务端（服务端只钳制 `packs`、不碰 `keys`）。提示文案同时
-   改成「⚠️ 分享后这张卡会从你的图鉴移出，对方领取后归他所有」。同样走 ``PATCHES``。
-6. 在 ``</head>`` 之前插入 ``<script src="config.js"></script>``（**外链、不内联**：
+5. **网页端「分享」改成服务端动作**（S3）：原版点分享只在浏览器里 `giftSeal.encode()`
+   出码 + 画图，存档一点不动（同一张卡能被无限复制出去）。现在点分享先调
+   ``window.__bcardsShare(uid)`` → ``POST /api/ext/bcards100/web/share``：服务端在
+   同一把锁里把卡移出图鉴、落库、出码，**成功才画分享图**；失败（``not_owned`` /
+   ``auctioning`` / 断网）只弹提示、不画图。客户端不再自己算码，所以"分享=失去"
+   绕不过去。分享成功后本机镜像同步删卡并重画图鉴（``renderBinder()``）。
+   哨兵：`// bcards-share-server`。
+6. **抽卡必须带租约**（S3）：在 ``createPending()`` 开头插一行钩子
+   ``window.__bcardsLeaseArm()`` —— bridge 向服务端领一个随机数 seed，把
+   ``Math.random`` / ``crypto.getRandomValues`` 换成 ``mulberry32(seed)``，服务端用
+   同一个 seed 回放这一包来结算；领不到 seed 就不让开这一包（开了服务端也不认）。
+   哨兵：`// bcards-draw-lease`。
+7. 在 ``</head>`` 之前插入 ``<script src="config.js"></script>``（**外链、不内联**：
    它是唯一需要按部署环境改的文件，改它不该逼你重新合成 7MB 页面）与
    bridge.js 的内容（``<script>…</script>``，内联，不产生额外请求）。
 
@@ -47,6 +53,9 @@
 * 市场残留必须为 0：``id="marketView"``、``byId('marketGrid'/'marketFree'/…)``、
   ``data-claim`` / ``data-base`` / ``data-free`` 一个都不许剩，``claimGoldPack`` 只许剩
   那个空桩；
+* 分享必须走服务端：哨兵 `// bcards-share-server` 在、``window.__bcardsShare`` 被调用、
+  页面里**不再**出现 ``giftSeal.encode(viewed.id,viewed.age``；抽卡必须带租约：哨兵
+  `// bcards-draw-lease` 在、``__bcardsLeaseArm()`` 被调用；
 * 每段内联 ``<script>`` 都用 ``node --check`` 过一遍语法（有 node 才检查）。
 
 之后 ``/bcards/`` 直接返回这份文件即可，服务端不再做字符串注入。
@@ -149,30 +158,43 @@ def _remove_element(html: str, elem_id: str):
 # 就禁止分享，那条逻辑原样保留。
 
 #: 注入标记（哨兵）：成品页面里必须出现，构建自检会查它。
-SHARE_TRANSFER_MARK = '// bcards-share-transfer'
+#: 发布验收：``curl … | grep -c 'bcards-share-server'`` 必须 > 0。
+SHARE_TRANSFER_MARK = '// bcards-share-server'
+#: 抽卡租约钩子的哨兵：``createPending()`` 开头必须先领 seed（见 bridge.js 的 __bcardsLeaseArm）。
+DRAW_LEASE_MARK = '// bcards-draw-lease'
 
 #: 分享对话框 / 分享按钮上必须出现的警告文案（自检查它）。
 SHARE_WARNING = '会从你的图鉴移出'
 
-#: 注入原版脚本作用域的"分享即转移"函数。整段原样插入（见 PATCHES 里「需求 3」那一条）。
-#: 只用原版已有的全局量：save / storeSave / personKey / viewed / showBinder / renderBinder。
-SHARE_TRANSFER_JS = """\
-/* bcards-share-transfer：网页端「分享」= 转移（与 QQ 端 /分享、game/api.py::share_card 同口径）。
-   原版分享只把卡画成图片 + 生成礼物码，存档一点都不动，所以同一张卡能被无限复制出去。
-   这里在码生成之后把这张卡从存档里移出：
-   - 删 save.keys 里的 'id:age'；
-   - 连带清 cardWishes / nameOverrides / pastLives 里同一卡键的条目（否则以后重新抽到
-     同一张卡会继承上一个主人的愿望 / 改名 / 前世），以及 favorites 数组里的同一卡键；
-   - 然后调原版 storeSave() 写档：bridge.js 拦住这次 localStorage.setItem，防抖 500ms 后
-     POST /state 把整份存档传上去（服务端只钳制 packs、不碰 keys，所以删除能真正同步）。
-   拍卖校验不在网页端做：网页拿不到拍卖状态，服务端 game/api.py 那侧已有（拍卖中的卡拒绝
-   分享）。原版对"领取来的卡"（save.gifted）本来就禁止分享，那条逻辑原样保留。 */
-function removeCardAfterShare(key){
+#: 注入原版脚本作用域的"分享 = 服务端动作"辅助函数（整段插在 ``// ---- share ----`` 里面，
+#: 与 ``const shareButton=byId('shareButton');`` 同一作用域，因此能拿到原版的 save / storeSave /
+#: personKey / viewed / showBinder / renderBinder / giftPicture / openDialog / sharePicture）。
+SHARE_SERVER_JS = """\
+/* bcards-share-server：网页端「分享」改为**服务端执行**（与 QQ 端 /分享、game/api.py::share_card 同一条路径）。
+
+   原版分享只在浏览器里 giftSeal.encode() 出一个礼物码、把卡画成图片，存档一个字节都不动 ——
+   所以同一张卡能被无限复制出去，"分享=失去"只是一句文案（改 localStorage / 直接调接口就没有失去）。
+
+   现在：点分享 → window.__bcardsShare(uid) → POST /api/ext/bcards100/web/share →
+   服务端**在同一把锁里**把这张卡移出图鉴、落库、出码，成功才把码交回来。
+   失败（not_owned 图鉴里没有 / auctioning 正在拍卖 / 断网 / 登录失效）只弹提示，**不画图、不出码**。
+   分享成功后服务端已经删卡了，本机镜像同步删掉这张卡并重画图鉴（只是让界面一致，不是"授权"）。 */
+function bcardsShareFailText(result){
+  const reason=(result&&result.reason)||'';
+  if(reason==='not_owned')return '你的图鉴里没有这张卡（可能已经分享出去或卖掉了）';
+  if(reason==='auctioning')return '这张卡正在拍卖中，等拍卖结束（或流拍）后再分享';
+  if(reason==='unauthorized'||reason==='no_token')return '登录已失效：回 QQ 私聊再发一次 /登录，用新链接打开';
+  if(reason==='too-fast')return '操作太频繁了，稍后再试';
+  if(reason==='disabled')return '插件已关闭，网页端暂不可用';
+  if(result&&result.error)return String(result.error);
+  return '分享失败，请稍后再试';
+}
+/* 本机镜像同步删卡：服务端**已经**删了，这里只是让界面立刻一致（不改也不会让卡"复活"）。 */
+function bcardsDropCardLocally(key){
   try{
-    if(!key||!save||!Array.isArray(save.keys))return;
+    if(!key||typeof save==='undefined'||!save||!Array.isArray(save.keys))return;
     const at=save.keys.indexOf(key);
-    if(at<0)return;                                 // 本来就不在图鉴里：不写档，免得多传一次
-    save.keys.splice(at,1);
+    if(at>=0)save.keys.splice(at,1);
     for(const bag of [save.cardWishes,save.nameOverrides,save.pastLives]){
       if(bag&&Object.prototype.hasOwnProperty.call(bag,key))delete bag[key];
     }
@@ -180,11 +202,23 @@ function removeCardAfterShare(key){
       const starred=save.favorites.indexOf(key);
       if(starred>=0)save.favorites.splice(starred,1);
     }
-    if(typeof storeSave==='function')storeSave();   // 第一次写入：bridge 的防抖上传从这里接走
-    if(viewed&&personKey(viewed)===key)viewed=null; // 这张卡已经不属于玩家，别再当"当前查看的卡"
-    if(typeof showBinder==='function')showBinder(); // 原版：renderBinder() + show('binder')
-    else if(typeof renderBinder==='function')renderBinder();
+    if(typeof storeSave==='function')storeSave();
+    if(typeof viewed!=='undefined'&&viewed&&personKey(viewed)===key)viewed=null;
+    if(typeof showBinder==='function')showBinder();
+    else if(typeof renderBinder==='function')renderBinder();   // 服务端已删卡：图鉴必须立刻重画
   }catch(e){}
+}
+/* 服务端出码成功之后才画分享图 + 弹对话框（码一律用服务端返回的那个，不再在浏览器里算）。 */
+function bcardsShowShareDialog(key,code,who){
+  let picture=null;
+  try{
+    picture=giftPicture(who||viewed,code,(who&&who.name)||byId('personName').textContent);
+    sharePicture=picture;
+  }catch(e){ picture=null; }
+  const image=picture?`<img class="share-picture" alt="" src="${picture.toDataURL('image/png')}">`:'';
+  openDialog('分享',`<p class="share-sub">让其他人也拥有这张卡！</p>${image}<p class="share-code">${code}</p><div class="share-actions"><button type="button" class="claim" data-share="save">保存图片</button><button type="button" class="claim" data-share="copy" data-code="${code}">复制代码</button></div><p class="share-note">⚠️ 分享后这张卡会从你的图鉴移出，对方领取后归他所有（请先保存图片或复制上面的分享代码）</p>`);
+  try{if(typeof trophyBump==='function')trophyBump('shares');}catch(e){}
+  bcardsDropCardLocally(key);
 }
 """
 
@@ -349,16 +383,9 @@ PATCHES = [
         "      'The market restocks every fifteen minutes, and gifts are limited to three a day.',\n",
         "      'The market restocks once a day at 00:00, and gifts are limited to three a day.',\n",
     ),
-    # ---------------- 需求 3：网页端「分享」= 转移（原版只复制，不改存档） ----------------
+    # ---------------- 需求 3：网页端「分享」= 服务端动作（服务端删卡 + 出码） ----------------
     (
-        '分享对话框的说明原来写着"分享不会使你失去这张卡"——口径反了：网页端分享就是送出，'
-        '卡会从图鉴移出。改成明确警告（外加上面弹出的码/图片仍在，用户可以先保存/复制）',
-        '<p class="share-note">分享不会使你失去这张卡，其他人可以通过首页的礼物入口领取</p>',
-        '<p class="share-note">⚠️ 分享后这张卡会从你的图鉴移出，对方领取后归他所有'
-        '（请先保存图片或复制上面的分享代码）</p>',
-    ),
-    (
-        '分享按钮上加同一句警告（title 提示）：按钮里的 <span>分享</span> 由原版脚本'
+        '分享按钮上加一句警告（title 提示）：按钮里的 <span>分享</span> 由原版脚本'
         "用 innerHTML 重绘，title 写在元素属性上不受影响",
         '<div class="share-row" id="shareRow" hidden><button type="button" class="share-button" '
         'id="shareButton"></button></div>',
@@ -366,21 +393,46 @@ PATCHES = [
         'id="shareButton" title="⚠️ 分享后这张卡会从你的图鉴移出，对方领取后归他所有"></button></div>',
     ),
     (
-        '在分享动作所在的作用域里注入 removeCardAfterShare()（原版全局量 save / storeSave / '
-        'personKey / viewed / showBinder 都在同一段脚本里）；哨兵 ' + SHARE_TRANSFER_MARK,
+        '在分享动作所在的作用域里注入辅助函数（原版全局量 save / storeSave / personKey / viewed / '
+        'showBinder / giftPicture / openDialog 都在同一段脚本里）；哨兵 ' + SHARE_TRANSFER_MARK,
         "// ---- share ----\n"
         "const shareButton=byId('shareButton');\n",
         "// ---- share ----\n"
-        + SHARE_TRANSFER_JS +
+        + SHARE_SERVER_JS +
         "const shareButton=byId('shareButton');\n",
     ),
     (
-        '分享成功后立刻把这张卡从存档里移出（openDialog 已经把码/图片交给用户、'
-        'trophyBump 记完分享数之后）。这是唯一一个分享入口，挂在这里就够',
-        "  trophyBump('shares');\n});\n",
-        "  trophyBump('shares');\n"
-        "  removeCardAfterShare(key); " + SHARE_TRANSFER_MARK + "：分享即转移，卡随即从图鉴移出\n"
-        "});\n",
+        '分享动作改成**先调服务端**（window.__bcardsShare → POST /web/share）：服务端删卡 + 出码，'
+        '成功才画分享图；失败（not_owned / auctioning / 断网）只弹提示、不画图。'
+        '客户端不再自己 giftSeal.encode()，所以"分享=失去"绕不过去。哨兵 ' + SHARE_TRANSFER_MARK,
+        "  const code=giftSeal.encode(viewed.id,viewed.age,save.cardWishes[key]??0);\n"
+        "  sharePicture=giftPicture(viewed,code,byId('personName').textContent);\n"
+        "  openDialog('分享',`<p class=\"share-sub\">让其他人也拥有这张卡！</p><img class=\"share-picture\" "
+        "alt=\"\" src=\"${sharePicture.toDataURL('image/png')}\"><p class=\"share-code\">${code}</p>"
+        "<div class=\"share-actions\"><button type=\"button\" class=\"claim\" data-share=\"save\">"
+        "保存图片</button><button type=\"button\" class=\"claim\" data-share=\"copy\" data-code=\"${code}\">"
+        "复制代码</button></div><p class=\"share-note\">分享不会使你失去这张卡，其他人可以通过首页的礼物入口领取</p>`);\n"
+        "  trophyBump('shares');\n",
+        "  const serverShare=window.__bcardsShare; " + SHARE_TRANSFER_MARK + "：分享交给服务端执行（删卡 + 出码）\n"
+        "  if(typeof serverShare!=='function'){openDialog('分享','<p>分享需要联网：请用 QQ 里那条链接打开本页</p>');return;}\n"
+        "  const who=viewed;\n"
+        "  Promise.resolve(serverShare(key)).then(function(result){\n"
+        "    if(!result||!result.ok||!result.code){openDialog('分享','<p>'+bcardsShareFailText(result)+'</p>');return;}\n"
+        "    bcardsShowShareDialog(key,String(result.code),who);\n"
+        "  }).catch(function(){openDialog('分享','<p>分享失败：网络不稳，请稍后再试</p>');});\n",
+    ),
+    # ---------------- 需求 2：抽卡必须带租约（开包前先领 seed） ----------------
+    (
+        '开包入口 createPending() 开头先向服务端领抽卡租约（bridge 的 __bcardsLeaseArm）：拿到 seed 才'
+        '把 Math.random / crypto.getRandomValues 换成确定性流，服务端据此回放结算；领不到就不开这一包 '
+        '（没有 seed 的那一次服务端不认，开了也白开）。哨兵 ' + DRAW_LEASE_MARK,
+        "function createPending(){\n"
+        "  if(pending&&(save.pending?.pack??'base:1')!==save.currentPack)parkPending();\n"
+        "  if(pending)return;\n",
+        "function createPending(){\n"
+        "  if(pending&&(save.pending?.pack??'base:1')!==save.currentPack)parkPending();\n"
+        "  if(pending)return;\n"
+        "  if(window.__bcardsLeaseArm&&window.__bcardsLeaseArm()===false)return; " + DRAW_LEASE_MARK + "：开包前必须领到抽卡凭证\n",
     ),
 ]
 
@@ -583,15 +635,27 @@ def _audit_build(html: str):
     if kept != 1 or 'function claimGoldPack(' not in html:
         return f'claimGoldPack 应只剩 1 处安全化空桩，实际 {kept} 处'
 
-    # 网页端「分享 = 转移」必须真的挂上了：哨兵 + 函数定义 + 调用点 + 警告文案
+    # 网页端「分享 = 服务端动作」必须真的挂上了：哨兵 + 辅助函数 + 服务端调用 + 警告文案
     if SHARE_TRANSFER_MARK not in html:
-        return f'分享=转移的注入缺失：页面里找不到哨兵 {SHARE_TRANSFER_MARK}'
-    if 'function removeCardAfterShare(key){' not in html:
-        return '分享=转移：找不到注入的 removeCardAfterShare() 定义'
-    if '\n  removeCardAfterShare(key);' not in html:
-        return '分享=转移：分享成功后没有调用 removeCardAfterShare(key)（卡不会被移出）'
+        return f'分享=服务端的注入缺失：页面里找不到哨兵 {SHARE_TRANSFER_MARK}'
+    if 'function bcardsShareFailText(result){' not in html:
+        return '分享=服务端：找不到注入的 bcardsShareFailText() 定义'
+    if 'function bcardsShowShareDialog(key,code,who){' not in html:
+        return '分享=服务端：找不到注入的 bcardsShowShareDialog() 定义（成功后画不了图）'
+    if 'const serverShare=window.__bcardsShare;' not in html:
+        return '分享=服务端：分享动作没有调 window.__bcardsShare（卡不会被服务端移出）'
+    if 'const code=giftSeal.encode(viewed.id,viewed.age' in html:
+        return '分享=服务端：客户端仍在自己 encode 礼物码（分享可以绕过服务端）'
+    if 'bcardsShowShareDialog(key,String(result.code),who);' not in html:
+        return '分享=服务端：服务端出码之后没有调用 bcardsShowShareDialog()'
     if SHARE_WARNING not in html:
-        return f'分享=转移：提示文案缺失（应含 {SHARE_WARNING!r}）'
+        return f'分享=服务端：提示文案缺失（应含 {SHARE_WARNING!r}）'
+
+    # 抽卡租约钩子：开包入口必须先领 seed（否则服务端会忽略这一包抽到的卡）
+    if DRAW_LEASE_MARK not in html:
+        return f'抽卡租约的注入缺失：页面里找不到哨兵 {DRAW_LEASE_MARK}'
+    if 'window.__bcardsLeaseArm()===false' not in html:
+        return '抽卡租约：createPending() 没有调用 __bcardsLeaseArm()（开包前领不到 seed）'
     return None
 
 
@@ -725,7 +789,7 @@ def _prepare(html: str):
         print('自检失败：' + error, file=sys.stderr)
         return None, error
     print('自检通过：三个入口 id 与市场视图 0 次出现、无裸解引用、无残留调用；'
-          '分享成功即移出这张卡（网页端 = 转移）已挂上')
+          '分享走服务端（删卡 + 出码）、开包前领抽卡租约 已挂上')
     return html, None
 
 

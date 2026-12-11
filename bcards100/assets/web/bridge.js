@@ -1,11 +1,22 @@
-/*! * 1000亿分之一 · 网页桥接脚本（bridge.js v3：链接带 token，无登录浮层，目标 iOS Safari 14+）
+/*! * 1000亿分之一 · 网页桥接脚本（bridge.js v4：链接带 token + 抽卡租约 + 服务端权威存档 + 服务端分享）
  * 注入到原版 index.html 的 </head> 之前：① 读 hash 里的 #token= → localStorage → replaceState 抹掉 hash；
  * ② 先画纯静态提示再同步 GET /state?token=…；③ 成功写镜像撤提示，失败说清原因；④ 拦截原版 storeSave 的
  * localStorage 写入，防抖 500ms 用 POST /state + Bearer 回写；⑤ 插件关闭（503 + reason:disabled）显示静态页
- * 且不写镜像；⑥ 左上角 QQ 头像。不用 cookie 做跨域会话（iOS Safari 默认阻止第三方 cookie）。无第三方依赖。
+ * 且不写镜像；⑥ 左上角 QQ 头像；⑦ 左上角头像。
+ *
+ * S3（服务端权威）追加的三件事：
+ *   ⑧ **抽卡租约**：开包那一刻（build_site 在 createPending() 头部注入的 __bcardsLeaseArm）先向服务端
+ *      领一个随机数 seed，并把 Math.random / crypto.getRandomValues 换成 mulberry32(seed) 的确定性流。
+ *      服务端用同一个 seed 在**自己的存档**上回放这一包 —— 客户端上传的"抽到了什么"根本不参与结算。
+ *      POST /state 时把 lease_id 一起带上；租约取一次就失效（同一租约用两次 = 第二次不算数）。
+ *   ⑨ **服务端存档回灌**：POST /state 的 200 响应体里带服务端最终存档，这里直接覆盖 localStorage
+ *      镜像；回放结果与本机不一致时按服务端刷新页面（自愈，玩家不会看到一个"不存在的卡"）。
+ *   ⑩ **服务端分享**：window.__bcardsShare(uid) 调 POST /web/share —— 服务端删卡 + 出码，
+ *      "分享=失去"再也无法靠改本地数据绕过。
+ * 不用 cookie 做跨域会话（iOS Safari 默认阻止第三方 cookie）。无第三方依赖。
  */
 (function () { 'use strict'; var STORE_KEY = 'human-archive-pixel-2', TOKEN_KEY = 'bcards_token'; var API_BASE = String(window.BCARDS_API_BASE || '').replace(/\/+$/, '');
-  var API = API_BASE + '/api/ext/bcards100', STATE_URL = API + '/state'; var WHOAMI_URL = API + '/login/whoami'; var SITE_URL = String(window.BCARDS_SITE_URL || '').replace(/\/+$/, '');
+  var API = API_BASE + '/api/ext/bcards100', STATE_URL = API + '/state', LEASE_URL = API + '/draw/lease', SHARE_URL = API + '/web/share'; var WHOAMI_URL = API + '/login/whoami'; var SITE_URL = String(window.BCARDS_SITE_URL || '').replace(/\/+$/, '');
   var QLOGO_APPID = String(window.BCARDS_QLOGO_APPID || '').replace(/[^0-9]/g, '') || '102000590'; var QLOGO_BASE = 'https://q.qlogo.cn/qqapp/' + QLOGO_APPID + '/';
   var FLUSH_DELAY = 500; var FONT = '-apple-system,BlinkMacSystemFont,"PingFang SC","Microsoft YaHei",sans-serif';
   // 原版的三个入口（说明 / 存档数据 / 市场）已经在构建期（tools/build_site.py）从页面源码里**真删**了，
@@ -29,13 +40,99 @@
   var DOCK_CSS = '@media (max-width:560px){#sharedDock .home-entries{visibility:hidden!important;height:0!important;overflow:hidden!important}#bcards-dock{display:flex!important}}#bcards-dock{display:none;position:fixed;left:0;right:0;bottom:0;z-index:2147482000;background:#15121f;border-top:1px solid #2b2740;padding:4px 2px calc(4px + env(safe-area-inset-bottom));justify-content:space-around;align-items:center}#bcards-dock button{flex:1 1 0;min-width:0;display:flex;flex-direction:column;align-items:center;gap:1px;background:none;border:0;color:#a9a3c2;font:10px/1.1 -apple-system,system-ui,sans-serif;padding:2px}#bcards-dock button.on{color:#fff}#bcards-dock i{font-style:normal;font-size:15px;line-height:1}';
   var token = '', revision = 0; var authorized = false, suppress = false, pending = null;
   var flushTimer = null, inFlight = false, hookInstalled = false, booted = false, rawSetItem = null; var dot = null, dotState = '', avatarBox = null, avatarImg = null;
+  // S3：抽卡租约 / 服务端存档回灌 / 确定性随机源
+  var leaseId = '', knownPacks = {}, rngStream = null, rngInstalled = false, rawMathRandom = Math.random, rawGetValues = null;
+  // leaseArmedAt：这个租约是什么时候领的；streamUsed：这一包的随机数流是否已经被消耗过（= 结果已算好）
+  var leaseArmedAt = 0, streamUsed = false; var LEASE_REUSE_MS = 240000;
+  try { rawGetValues = window.crypto && window.crypto.getRandomValues; } catch (e) { rawGetValues = null; }
   try { rawSetItem = window.Storage && window.Storage.prototype && window.Storage.prototype.setItem; } catch (e) { rawSetItem = null; }
   function el(tag, css, text) { var n = document.createElement(tag); if (css) n.style.cssText = css; if (text != null) n.textContent = text; return n; }
   function parse(text) { try { return JSON.parse(text || 'null'); } catch (e) { return null; } }
   function mount(n) { try { (document.body || document.documentElement).appendChild(n); } catch (e) { try { document.documentElement.appendChild(n); } catch (e2) { /* 放弃 */ } } }
   function storeGet(key) { try { return window.localStorage.getItem(key) || ''; } catch (e) { return ''; } }
   function storeSet(key, value) { try { if (rawSetItem) rawSetItem.call(window.localStorage, key, value); else window.localStorage.setItem(key, value); } catch (e) { /* 隐私模式 */ } }
-  function writeLocalSave(save) { suppress = true; storeSet(STORE_KEY, typeof save === 'string' ? save : JSON.stringify(save)); suppress = false; } /** 顶部红色横幅：手机上没有控制台，脚本出错要让用户能截图定位。 */
+  function writeLocalSave(save) { suppress = true; storeSet(STORE_KEY, typeof save === 'string' ? save : JSON.stringify(save)); suppress = false; }
+
+  // ===================== S3：服务端权威（抽卡租约 / 存档回灌 / 分享）=====================
+  // ① 抽卡租约：开包那一刻（build_site 注入到原版 createPending() 开头）先向服务端领一个 seed，
+  //    把 Math.random / crypto.getRandomValues 换成 mulberry32(seed) 的确定性流；服务端用同一个
+  //    seed 在**自己的存档**上回放这一包 —— 回放结果才是真相，上传的"抽到了什么"只是显示。
+  // ② 存档回灌：POST /state 的 200 响应体里带服务端最终存档，覆盖本地镜像；回放结果与本机不一致
+  //    时按服务端刷新（自愈，玩家不会看到一个服务端并不承认的卡）。
+  // ③ 服务端分享：window.__bcardsShare(uid) → POST /web/share（服务端删卡 + 出码）。
+  var LEASE_REUSE_MS = 240000;
+  function mulberry32(seed) { var state = seed >>> 0; return function () { state = (state + 0x6D2B79F5) | 0;
+      var t = Math.imul(state ^ (state >>> 15), 1 | state); t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) | 0;
+      return ((t ^ (t >>> 14)) >>> 0) / 4294967296; }; }
+  /** seed（32 位十六进制文本）→ mulberry32 的 32 位初值：与 Python 侧 lease.seed_value 完全一致（只看低 32 位）。 */
+  function seedOf(text) { var hex = String(text || '').replace(/[^0-9a-fA-F]/g, ''), tail = hex.slice(-8);
+    if (!tail) return 0; var value = parseInt(tail, 16); return isFinite(value) ? (value >>> 0) : 0; }
+  /** 装上随机源钩子（只装一次）：没有 seed 时原样转给浏览器原生实现（视觉动效照旧真随机）。 */
+  function installRng() { if (rngInstalled) return; rngInstalled = true;
+    try { Math.random = function () { if (!rngStream) return rawMathRandom(); streamUsed = true; return rngStream(); }; } catch (e) { /* 忽略 */ }
+    try { if (rawGetValues) { window.crypto.getRandomValues = function (array) { if (!rngStream) return rawGetValues.call(window.crypto, array);
+          streamUsed = true; for (var i = 0; i < array.length; i++) { array[i] = (rngStream() * 4294967296) >>> 0; } return array; }; } } catch (e) { /* 忽略 */ } }
+  function packsOf(save) { return (save && save.packs && typeof save.packs === 'object') ? save.packs : {}; }
+  function rememberServerSave(save) { knownPacks = packsOf(save); }
+  function countOf(table, key) { var value = table ? table[key] : 0; return (typeof value === 'number' && isFinite(value)) ? value : 0; }
+  /** 这次写回的存档里"有包被消耗"（= 真的开过包）→ 才把租约带上；顺手清掉租约（一次性）。 */
+  function takeLeaseId(save) { if (!leaseId) return ''; var now = packsOf(save), key;
+    for (key in knownPacks) { if (countOf(now, key) < countOf(knownPacks, key)) { var id = leaseId; leaseId = ''; return id; } } return ''; }
+  /** 当前卡包（读本地镜像；读不到就传空，让服务端按"包数差量"反推）。 */
+  function currentPackOf() { var save = parse(storeGet(STORE_KEY)), pack = save && save.currentPack;
+    return (typeof pack === 'string' && /^[A-Za-z]+:/.test(pack)) ? pack : ''; }
+  /** 同步领一个租约：开包前必须拿到 seed。**刻意不带自定义请求头**（token 走 ?token=），
+   *  这样它是 CORS"简单请求"、不触发预检，同步 XHR 才可靠。 */
+  function syncLease() { if (!token) return null; var xhr = new XMLHttpRequest();
+    try { xhr.open('POST', LEASE_URL + '?token=' + encodeURIComponent(token), false);
+      xhr.setRequestHeader('Content-Type', 'text/plain;charset=UTF-8');
+      xhr.send(JSON.stringify({ pack: currentPackOf(), revision: revision })); } catch (e) { return null; }
+    if (xhr.status !== 200) return null; var data = parse(xhr.responseText); return (data && data.ok && data.seed) ? data : null; }
+  function keysChanged(sent, serverSave) { var a = (sent && sent.keys) || [], b = (serverSave && serverSave.keys) || [];
+    if (a.length !== b.length) return true; return a.slice().sort().join(',') !== b.slice().sort().join(','); }
+  /** 接住服务端的最终存档：revision / 包数基线 / 必要时整份覆盖镜像并按服务端刷新。 */
+  function applyServerState(data, sent) { if (!data) return;
+    if (typeof data.revision === 'number') revision = data.revision;
+    if (data.save) rememberServerSave(data.save);
+    if (data.ignored && data.ignored.length) {   // 服务端没认这批卡：本页版本旧了 / 本地数据被改过
+      toast('服务端没有采纳本机多出来的 ' + data.ignored.length + ' 张卡，正在按服务端刷新…');
+      setTimeout(function () { location.replace(String(location.href).split('#')[0].split('?')[0] + '?v=' + Date.now()); }, 1500); return; }
+    if (data.save && sent && keysChanged(sent, data.save)) { writeLocalSave(data.save); setDot('busy');
+      toast('服务端结算结果与本机不同，正在按服务端刷新…'); setTimeout(function () { window.location.reload(); }, 1200); } }
+  /** 同步结算一次待写存档（开包前调用），返回是否成功。 */
+  function flushSync() { if (!authorized || pending === null) return false;
+    var text = pending, save = parse(text); pending = null; cancelTimer(); if (!save) return false;
+    var body = { save: save, revision: revision }, id = takeLeaseId(save); if (id) body.lease_id = id;
+    var xhr = new XMLHttpRequest(), data = null;
+    try { xhr.open('POST', STATE_URL, false); xhr.setRequestHeader('Content-Type', 'application/json');
+      xhr.setRequestHeader('Authorization', 'Bearer ' + token); xhr.send(JSON.stringify(body));
+      data = parse(xhr.responseText); } catch (e) { pending = text; return false; }
+    if ((xhr.status === 200 || xhr.status === 409) && data) { applyServerState(data, save); return xhr.status === 200; }
+    pending = text; return false; }
+  /** 开包那一刻的钩子（build_site.py 注入到原版 createPending() 开头）：false = 本次开包不进行。
+   *  领不到租约时宁可不让开 —— 没有 seed 的那一包服务端不认，开了也白开。 */
+  function armForDraw() { if (!authorized || !token) return true;
+    installRng(); if (!inFlight) flushSync();       // 有异步写在飞就先不插队（插队会撞 revision）
+    // 还没结算的那一包：它的结果是用手里这个 seed 算出来的，必须沿用它（重新领会让旧租约作废）。
+    if (leaseId && streamUsed && (Date.now() - leaseArmedAt) < LEASE_REUSE_MS) return true;
+    var issued = syncLease();
+    if (!issued) { toast('网络不稳：这次没能领到抽卡凭证，请稍后重试'); return false; }
+    leaseId = String(issued.lease_id || ''); leaseArmedAt = Date.now(); streamUsed = false;
+    rngStream = mulberry32(seedOf(issued.seed));    // revision 只认写回响应里的（不从租约里改）
+    return true; }
+  window.__bcardsLeaseArm = armForDraw;
+  /** 服务端分享：「分享 = 失去」由服务端执行（删卡 + 出码），客户端绕不过去。 */
+  window.__bcardsShare = function (uid) { var card = String(uid || '');
+    if (!token) return Promise.resolve({ ok: false, reason: 'no_token', error: '还没有登录：请用 QQ 里那条链接打开本页' });
+    if (!card) return Promise.resolve({ ok: false, reason: 'invalid', error: '请先选中一张卡' });
+    return request('POST', SHARE_URL, JSON.stringify({ uid: card })).then(function (result) {
+      var data = result.data || {};
+      if (result.status === 200 && typeof data.ok === 'boolean') return data;
+      if (result.status === 401 || result.status === 403) return { ok: false, reason: 'unauthorized', error: '登录已失效，回 QQ 再发一次 /登录' };
+      if (result.status === 429) return { ok: false, reason: 'too-fast', error: '操作太频繁了，稍后再试' };
+      if (isDisabledResult(result)) return { ok: false, reason: 'disabled', error: '插件已关闭，网页端暂不可用' };
+      return { ok: false, reason: 'network', error: '连不上服务器，请检查网络后再试' }; }); };
+ /** 顶部红色横幅：手机上没有控制台，脚本出错要让用户能截图定位。 */
   function showErrorBar(text) { try { var bar = document.getElementById('bcards-error-bar'); if (!bar) { bar = el('div', BAR_CSS); bar.id = 'bcards-error-bar'; mount(bar); }
       bar.textContent = '脚本出错：' + text; } catch (e) { /* 忽略 */ } }
   window.addEventListener('error', function (event) { showErrorBar((event && (event.message || event.error)) || '未知错误'); }); window.__bcardsShowError = showErrorBar;
@@ -119,7 +216,8 @@
       else if (isDisabledResult(result)) { authorized = false; setDot('fail'); showDisabledHint(); }
       else if (result.status === 401 || result.status === 403) { authorized = false; forgetToken(); setDot('fail'); expiredHint(); } else { setDot('fail'); if (pending === null) pending = text; }
     }); } function flushNow() { if (!authorized || pending === null) return; var save = parse(pending); if (!save) return;
-    var body = JSON.stringify({ save: save, revision: revision }), headers = { 'Content-Type': 'application/json', 'Authorization': 'Bearer ' + token };
+    var lease = takeLeaseId(save), bag = { save: save, revision: revision }; if (lease) bag.lease_id = lease;
+    var body = JSON.stringify(bag), headers = { 'Content-Type': 'application/json', 'Authorization': 'Bearer ' + token };
     pending = null; cancelTimer();
     try { if (window.fetch) { window.fetch(STATE_URL, { method: 'POST', keepalive: true, body: body, headers: headers }); return; } } catch (e) { /* 退化到同步 XHR */ }
     try { var xhr = new XMLHttpRequest(); xhr.open('POST', STATE_URL, false); xhr.setRequestHeader('Content-Type', 'application/json'); xhr.setRequestHeader('Authorization', 'Bearer ' + token); xhr.send(body); } catch (e2) { /* 放弃 */ }
@@ -127,7 +225,7 @@
     document.addEventListener('visibilitychange', function () { if (document.visibilityState === 'hidden') flushNow(); });
     window.addEventListener('pagehide', flushNow); window.addEventListener('beforeunload', flushNow); }
   // ---- 启动 ----
-  function startGame(payload) { revision = payload && typeof payload.revision === 'number' ? payload.revision : 0; authorized = true; if (payload && payload.save) writeLocalSave(payload.save);
+  function startGame(payload) { revision = payload && typeof payload.revision === 'number' ? payload.revision : 0; authorized = true; if (payload && payload.save) { writeLocalSave(payload.save); rememberServerSave(payload.save); }
     hideHint(); revealPage(); hookStorage(); bindFlushEvents(); setDot('ok'); loadIdentity(); } function boot() { if (booted) return; booted = true; hideNativeEntries();
     token = loadToken(); setDot(token ? 'busy' : 'fail');
     if (!token) return showHint('还没有登录', '直接打开网页是进不去的：回 QQ 私聊机器人发一条 /登录，点它回复的那条链接进来。', configHint()); showHint('正在同步存档…', '存档只存在服务端一份，读完就开始。'); var result = syncRequest(stateUrl());
@@ -138,7 +236,8 @@
     if (!result.status) return showHint('连不上服务器', '网络不通，或者接口域名没开 HTTPS。检查网络后再点一次 QQ 里那条链接。', httpsProblem() || configHint()); return showHint('服务器开小差了', '接口返回 HTTP ' + result.status + '，稍后再点一次链接试试。', configHint());
   }
   window.__bcardsBridge = { version: '3.0.0-avatar-disabled', api: API, site: SITE_URL, flush: flush, hideEntries: hideNativeEntries, qlogo: function (userId) { return qlogoUrl(userId || 'test-openid'); },
-    state: function () { return { authorized: authorized, revision: revision, hasToken: !!token, pending: pending !== null, qlogoAppId: QLOGO_APPID }; } };
+    state: function () { return { authorized: authorized, revision: revision, hasToken: !!token, pending: pending !== null, qlogoAppId: QLOGO_APPID, leaseId: leaseId, leaseArmed: !!rngStream }; },
+    lease: function () { return { leaseId: leaseId, armed: !!rngStream }; }, share: function (uid) { return window.__bcardsShare(uid); } };
   try { boot(); } catch (error) {
     try { showHint('网页启动失败', '请把这张截图发给管理员，也可以回 QQ 再发一次 /登录 换条新链接。', configHint()); } catch (e2) { /* 忽略 */ }
     try { if (window.console) window.console.error('[bcards] bridge 启动失败', error); } catch (e) { /* 忽略 */ } } })();

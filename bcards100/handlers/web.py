@@ -1337,7 +1337,7 @@ async def api_web_share(request: web.Request):
         return _fail('invalid', '请求体不是合法 JSON')
     card = str(payload.get('uid') or payload.get('card') or '').strip()
     if not card:
-        return _fail('invalid', '请选择要分享的卡牌')
+        return _fail('invalid', '缺少 uid：请先选中要分享的那张卡')
     try:
         result = await asyncio.to_thread(_share_card, openid, card)
     except Exception:

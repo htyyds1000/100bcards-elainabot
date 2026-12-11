@@ -1629,10 +1629,17 @@ def export_text(user_id) -> str:
 def import_text(user_id, text: str) -> dict:
     """导入存档文本，返回 ``{'ok','save','reason','detail','violations'}``。
 
-    S2 起，导入也要过一遍增量校验（:func:`game.validate.validate_upload`）：
-    "/导入" 是玩家能自己塞存档的另一条入口（和网页的 ``POST /state`` 等价），
-    所以规则与网页那条完全一致 —— ``security.strict=false`` 时按服务端重算的值修正后
-    落库，``strict=true`` 时直接拒绝（``reason='invalid_save'``）。
+    导入是玩家能自己塞存档的另一条入口（和网页的 ``POST /state`` 等价），所以它走
+    **和网页完全一样的两道闸**：
+
+    1. ``game.validate.validate_upload`` —— 增量校验（``security.strict=true`` 时只要有
+       服务端解释不了的增量就直接拒绝，``reason='invalid_save'``）；
+    2. ``game.authority.merge_upload`` —— **服务端权威合并**：卡 / 包 / 开包数 / 等级 /
+       保底 / 剧情 / 市场 / 奖杯一律取服务端现值，导入进来的只有装饰项（音效、收藏夹、
+       改名、愿望……）能生效，而且照样要过"指向的卡必须真的在图鉴里"这类校验。
+
+    换句话说：``/导入`` 能恢复"设置"，恢复不了"资产" —— 手里拿着一份改过的存档文本
+    也变不出卡和包来（导入**不带抽卡租约**，所以它永远走"只认服务端资产"这条路）。
     """
     # 先解析（不落库），再校验，最后才写库：避免"写进去了才发现是作弊档"
     parse = getattr(store, '_from_text', None)
@@ -1666,7 +1673,16 @@ def import_text(user_id, text: str) -> dict:
             return {'ok': False, 'reason': outcome.get('reason') or 'invalid_save',
                     'detail': '存档里有服务端解释不了的增量，已拒绝导入',
                     'save': stored, 'violations': violations}
-        save = store.put_save(uid, outcome.get('save') or parsed)
+        # ---- S3：服务端权威合并（导入也只能改装饰项，改不了资产）----
+        try:
+            from . import authority as authority_module
+            merged = authority_module.merge_upload(uid, parsed, stored)
+        except Exception as error:          # 合并坏了：退回校验后的那份（绝不卡住导入）
+            runtime.log.warning(f'导入权威合并异常（{uid}），改用校验结果：{error}')
+            merged = outcome.get('save') or parsed
+        if not isinstance(merged, dict):
+            merged = stored
+        save = store.put_save(uid, merged)
         try:
             ledger.snapshot_baseline(uid, save)
         except Exception as error:
@@ -1678,6 +1694,9 @@ def import_text(user_id, text: str) -> dict:
             detail = '已按服务端数据修正：' + validate_module.violation_text(violations)
         except Exception:
             detail = '已按服务端数据修正'
+    else:
+        detail = ('导入完成：音效 / 收藏夹 / 改名 / 愿望等设置已恢复，'
+                  '卡与卡包以服务端为准')
     return {'ok': True, 'reason': None, 'detail': detail, 'save': save,
             'violations': violations}
 

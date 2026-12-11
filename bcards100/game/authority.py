@@ -367,6 +367,10 @@ def _apply_cosmetics(incoming: dict, result: dict) -> dict:
     """
     report = {'applied': [], 'dropped': []}
     for field in COSMETIC_KEYS:
+        if field in incoming and incoming[field] is None and result.get(field) is None:
+            # 两边都是空（例如新档的 giftDay / market）：不算"被剔除"，
+            # 免得上传一次存档就往日志里写一行没意义的东西。
+            continue
         accept, value = _cosmetic(field, incoming, result)
         if accept:
             result[field] = value
@@ -418,6 +422,37 @@ def replay_lease(server_save: dict, incoming: dict, lease: dict):
     return replayed, 'ok', pack
 
 
+def mismatch_policy() -> str:
+    """回放结果与客户端所报不一致时怎么办（``security.replay_mismatch``）。
+
+    * ``'replay'``（默认）—— 以**服务端回放结果**为准：改本地数据加的卡一张都不算；
+    * ``'bounded'`` —— 退回 :mod:`game.validate` + :mod:`game.clamp` 的**有界接受**：
+      万一 Python 版抽卡与浏览器逐位不一致（现阶段观测到的极少数高稀有度卡包），
+      玩家不会因此丢掉自己真抽到的卡；代价是"改得不多"的作弊也能蒙过去一点。
+      线上发现"回放与我看到的不一样"的比例异常时，把这个值改掉即可立刻止血。
+    """
+    try:
+        value = str(runtime.config_get('security.replay_mismatch', 'replay') or '').strip().lower()
+    except Exception:
+        return 'replay'
+    return 'bounded' if value == 'bounded' else 'replay'
+
+
+def audit_replay_mismatch(openid, mismatch: dict, *, pack: str = '') -> None:
+    """「客户端报的卡与服务端回放不一致」：留一条审计（含两边的卡），便于定位真 bug。"""
+    detail = json.dumps({'pack': pack,
+                         'client': list((mismatch or {}).get('client') or [])[:AUDIT_CARDS_LIMIT],
+                         'server': list((mismatch or {}).get('server') or [])[:AUDIT_CARDS_LIMIT],
+                         'policy': mismatch_policy()}, ensure_ascii=False)
+    audit('draw_replay_mismatch', openid, detail=detail, pack=pack)
+    try:
+        runtime.log.warning(f'抽卡回放与客户端所报不一致（{_uid(openid)}）：pack={pack} '
+                            f'client={(mismatch or {}).get("client")} '
+                            f'server={(mismatch or {}).get("server")}')
+    except Exception:      # pragma: no cover
+        pass
+
+
 def keys_gained(incoming_save, server_save) -> list[str]:
     """客户端声称"新抽到"的卡键（相对服务端存档的差集，只留合法卡键）。"""
     before = set(_keys_of(server_save))
@@ -458,7 +493,7 @@ def plan_upload(openid, incoming_save, server_save, *, lease=None) -> dict:
     server = server_save if isinstance(server_save, dict) else {}
     report = {'save': {}, 'mode': 'bare', 'reason': 'ok', 'pack': '', 'cards': [],
               'gained': [], 'ignored': [], 'cosmetic': {'applied': [], 'dropped': []},
-              'needs_legacy': False}
+              'needs_legacy': False, 'mismatch': None}
     try:
         # ---- ① 权威基线：服务端存档（带租约时换成回放结果）----
         base = copy.deepcopy(server)
@@ -472,6 +507,16 @@ def plan_upload(openid, incoming_save, server_save, *, lease=None) -> dict:
                 report['mode'] = 'lease'
                 before = set(_keys_of(server))
                 report['cards'] = [key for key in _keys_of(replayed) if key not in before]
+                # 客户端"说"自己抽到的卡 vs 服务端回放出来的卡：不一致 = 改过本地数据，
+                # 或者（极少数）Python 版抽卡与浏览器逐位不一致。两种都留痕，交给运维判断
+                # （切换 ``security.replay_mismatch`` 见 :func:`mismatch_policy`）。
+                claimed = [key for key in _keys_of(incoming) if key not in before]
+                if sorted(claimed) != sorted(report['cards']):
+                    report['mismatch'] = {'client': claimed, 'server': list(report['cards'])}
+                    if mismatch_policy() == 'bounded':
+                        # 兜底口径：不回放结果，退回有界接受 —— 宁可放过也不删玩家的卡
+                        report['mode'] = 'fallback'
+                        report['needs_legacy'] = True
             else:
                 # 判不了：既不删玩家的卡，也不让客户端说了算 —— 交给调用方走有界路径
                 report['mode'] = 'fallback'

@@ -353,3 +353,140 @@ grep -c 'claimGoldPack' assets/web/index.html                              # 期
 grep -c 'data-claim' assets/web/index.html                                 # 期望 0
 grep -c 'data-base\|data-free' assets/web/index.html                        # 期望 0
 ```
+
+---
+
+## 9. 服务端权威存档（S3）：客户端存档只是「显示缓存」
+
+**口径变了**：以前 `POST /api/ext/bcards100/state` 收下客户端上传的**整份存档**，
+`game/validate.py` 只能按账本给一个上限（改得不多就放过），于是"改
+`localStorage` 加卡 / 改等级 / 改开包数"是能生效的。现在改成**服务端合并**：
+
+落实在 `game/authority.py`（新增）+ `game/webstate.py::put_authority`（新增）：
+
+| 分组 | 字段 | 采信谁 | 校验 |
+| --- | --- | --- | --- |
+| `DERIVED_KEYS`（资产） | `keys` `packs` `draws` `level` `chests` `pity` `pitySR` `urPity` `drama` `market` `trophy` `gifted` `pending` `parked` `baseLimited` | **只认服务端** | 客户端传什么都不写库（带租约时换成服务端回放结果） |
+| `COSMETIC_KEYS`（装饰） | `sound` `guideSeen` `currentPack` `lang` `nameOverrides` `pastLives` `favorites` `cardWishes` `wishHistory` `freeUsed` `giftDay` | 采信客户端 | 指向的卡必须真的在图鉴里；愿望 id 必须合法；`currentPack` 必须是存档里有的包；`wishHistory` 裁到 99；`giftDay` 只认"今天"且计数只增不减 |
+
+* 两个列表合起来**覆盖原版存档的全部字段**（`tests/test_authority.py::test_authority_key_lists_are_complete` 守着这条）；
+* `POST /state` 的 200 响应体里带**服务端最终存档**（`save`），`bridge.js` 直接覆盖
+  localStorage 镜像 —— 客户端之后只是显示器；
+* revision 对不上 → 409 + 服务端最新存档（bridge 用它自愈并刷新）。
+
+### 9.1 抽卡必须带租约（`security.require_lease_for_draw`，默认 `true`）
+
+* `POST /api/ext/bcards100/draw/lease`：领 `{lease_id, seed, ttl}`（一次性、一人一时一个）；
+* `bridge.js` 在开包那一刻（build 期注入到原版 `createPending()` 开头的
+  `window.__bcardsLeaseArm()`）把 `Math.random` / `crypto.getRandomValues` 换成
+  `mulberry32(seed)` 的确定性流（与 `dev/tools/pack_ref.mjs` 的参考实现逐位一致），
+  领不到 seed 就**不让开这一包**；
+* 服务端拿同一个 seed 在**自己的存档**上回放这一包（`game/lease.py::replay` →
+  `game/packs.py::open_pack`），回放结果才是落库值；包真的被扣、`draws` 真的 +1；
+* 没有有效租约却"多出了卡" → 一张都不认 + `audit.log('draw_without_lease')`；
+* 判不了的包（前世 / 同名 / 反推不出包 / 服务端没有这个包）→ **不删玩家的卡**，
+  退回 `validate + clamp` 的有界接受并记 `draw_unverifiable`；
+* 回放结果与客户端所报不一致 → 记 `draw_replay_mismatch`（默认以回放为准；
+  `security.replay_mismatch=bounded` 可切成"有界接受"止血，见第 11 节）。
+
+### 9.2 网页端「分享」= 服务端动作（`POST /web/share`）
+
+```http
+POST /api/ext/bcards100/web/share      Authorization: Bearer <token>
+{"uid": "17252811549:329"}
+→ {"ok": true, "code": "…", "card": "17252811549:329", "name": "…", "bits": [0/1 ×125], "total": 12}
+→ {"ok": false, "reason": "not_owned" | "auctioning" | "pending" | "invalid" | "store" | "encode", "error": "中文说明"}
+```
+
+* 服务端在 `store.with_lock` 里删卡 + 落库 + 出码（`game/api.py::share_card`），
+  网页端 `window.__bcardsShare(uid)` 调它；**成功才画分享图**，失败只弹提示；
+* 客户端不再自己 `giftSeal.encode()` —— 构建期自检会查"页面里没有客户端出码"；
+* 分享成功后本机镜像同步删卡并重画图鉴（服务端已经删了，这只是让界面一致）。
+
+### 9.3 `/导入` 也只恢复装饰项
+
+`game/api.py::import_text` 现在走 `validate（strict 闸门）→ authority.merge_upload`：
+导入能恢复音效 / 收藏夹 / 改名 / 愿望这些设置，**恢复不了卡与卡包**（导入不带抽卡租约）。
+
+### 9.4 审计：10 条写入口逐条核对
+
+| # | 入口 | 服务端权威？ | 本轮改了什么 | 剩余风险 |
+| --- | --- | --- | --- | --- |
+| 1 | QQ `/抽卡`（`handlers/commands.act_draw`） | 是 | 未改（本来就是服务端执行） | 无（不经过客户端存档） |
+| 2 | 网页抽卡（`/draw/lease` + `/state` 的 `lease_id`） | 是 | 新增租约端点 + 服务端回放结算 + 前端 arm/回放 | 极少数高稀有度包回放可能与浏览器不一致（见 11.1） |
+| 3 | 商店买包 `/买`、`web/shop/buy` | 是 | 未改（`api.shop_buy` 扣币 + `ledger.record_pack` 记账） | 无（客户端改 `packs` 不再生效） |
+| 4 | 市场货架购买 / 免费基础包 / 等级黄金包 | 是 | 未改（`api.claim_offer` / `claim_base` / `claim_gold`，服务端动作 + 记账）；网页端领取入口已在构建期删除 | 网页端没有对应接口，别再临时加回来 |
+| 5 | 拍卖上架 / 出价 / 结算 | 是 | 未改（`api.auction_*` → `game/auction.py`） | 无（金币走 `modules/economy`） |
+| 6 | 礼物领取 `/礼物`、发图解码 | 是 | 未改（`api.claim_gift` 服务端解析码 + 每日上限 + 记账） | `giftDay` 是装饰项：已加"只认今天 + 只增不减" |
+| 7 | 分享 / 送出 QQ `/分享`、`web/share` | 是 | 网页端改为服务端接口（新增 `/web/share`） | 无（卡由服务端删） |
+| 8 | 存档上传 `POST /state` | 是 | **重写**：`authority.merge_upload` + 返回服务端最终存档 | 见 11.2（旧页面缓存） |
+| 9 | 存档导入 `/导入` | 是 | 加 `authority.merge_upload`（只恢复装饰项） | 无（资产以服务端为准） |
+| 10 | 收藏 / 改名 / 前世 / 愿望 | 是（归属校验） | 新增 cosmetic 校验：只能指向**已拥有**的卡 | 改自己的卡面备注当然可以（本来就该允许） |
+| 11 | 等级 / 奖杯 / 图鉴统计 | 是 | 全部由服务端从 `keys` 重算（客户端传的 `level/chests/trophy` 直接忽略） | 无 |
+
+### 9.5 新增配置（`config.yaml` 的 `security` 段）
+
+```yaml
+security:
+  lease_ttl: 1800              # 抽卡租约有效期（秒）；新号首包是"预抽"，故放宽到 30 分钟
+  require_lease_for_draw: true # 抽卡必须带租约（false = 调试口径：有界接受，只记日志）
+  replay_mismatch: replay      # 回放与客户端所报不一致时：replay=以回放为准 / bounded=有界接受
+```
+
+### 9.6 验证方式
+
+```bash
+cd /home/dsh/100cards/elainabot
+PYTHONPATH=/home/dsh/xiuxian/.pylibs python3 -m pytest plugins/bcards100/tests/test_authority.py -q
+PYTHONPATH=/home/dsh/xiuxian/.pylibs python3 -m pytest \
+    plugins/bcards100/tests/test_web_shop.py plugins/bcards100/tests/test_validate.py \
+    plugins/bcards100/tests/test_clamp.py -q
+
+# 手工验"改本地数据没用"：网页 F12 里改 localStorage 的 keys 加一张卡 → 等 1 秒 →
+#   刷新 → 卡不见了；服务端日志里有一条 draw_without_lease。
+# 手工验"分享=失去"：网页图鉴 → 点开一张卡 → 分享 → 码出来了、图鉴立刻 -1 →
+#   刷新还在 -1（服务端已删）；拍卖中的卡点分享 → 只弹"正在拍卖中"，不画图。
+```
+
+构建 / 发布验收：
+
+```bash
+cd /home/dsh/100cards/elainabot/plugins/bcards100
+python3 tools/build_site.py /home/dsh/100cards/original_100bcards/original/index.html
+grep -c 'bcards-share-server' assets/web/index.html     # 期望 ≥1（分享走服务端）
+grep -c 'bcards-draw-lease' assets/web/index.html       # 期望 1（开包前领租约）
+grep -c 'giftSeal.encode(viewed.id' assets/web/index.html   # 期望 0（客户端不再自己出码）
+```
+
+## 10. 本轮改动的文件
+
+| 文件 | 改动 |
+| --- | --- |
+| `game/authority.py` | **新增**：`merge_upload` / `plan_upload`（服务端权威合并 + 租约回放 + cosmetic 校验） |
+| `game/webstate.py` | **新增** `put_authority()`（`/state` 的唯一落库入口）；`put_state()` 保留给测试/降级 |
+| `handlers/web.py` | 重写 `_state_post`（合并 + 回灌 + 409）；新增 `POST /draw/lease`、`POST /web/share` 与预检 |
+| `game/api.py` | `import_text` 追加 `authority.merge_upload`（导入只恢复装饰项） |
+| `runtime.py` | 新增 `security.require_lease_for_draw` / `security.replay_mismatch`，`lease_ttl` 默认 1800 |
+| `assets/web/bridge.js` | 租约 arming + `lease_id` 回写 + 服务端存档回灌 + `window.__bcardsShare` |
+| `tools/build_site.py` | 分享动作改成服务端优先（哨兵 `// bcards-share-server`）；`createPending()` 注入租约钩子（哨兵 `// bcards-draw-lease`） |
+| `tests/test_authority.py` | **新增** 35 条用例（真实 sqlite，不用的假经济模块） |
+
+## 11. 本轮**无法杜绝**的风险（写清楚，便于运维判断）
+
+1. **回放与浏览器逐位不一致**：`game/packs.py` 是对原版 JS 的 1:1 移植，但极少数
+   高稀有度卡包（实测 `mega` 包在 `draws>0` 的特定 seed 下）两边抽到的卡不同。
+   随机抽 120 例（10 种卡包 × 随机 draws/level/seed）**0 例不一致**，定向样本里
+   5 个 seed 命中 2 例。默认口径以回放为准，这会表现为"玩家看到的卡和刷新后的卡不同"
+   （卡包照扣）。**止血**：`security.replay_mismatch: bounded`，或直接
+   `security.require_lease_for_draw: false`。审计里查 `draw_replay_mismatch` 看比例。
+2. **旧页面缓存**：浏览器里开着的旧版页面不会领租约，它的抽卡会被服务端忽略。
+   卡包不会丢（回放不了就不落库），bridge 检测到"服务端没采纳"会强刷页面；
+   但玩家会经历一次"卡没进图鉴"。发版时建议把 `?v=` 加一，并让玩家刷新一次。
+3. **服务端算不出来的包**（前世 / 同名）：只能"有界接受"，即客户端声称的卡在
+   `draws` 增量允许的范围内被接受 —— 理论上可以伪造那一张卡的身份。
+   要彻底解决需要把 `drawId()` 的 `crypto.getRandomValues` 双字循环逐位移植（不在本轮范围）。
+4. **装饰项的本质是客户端说了算**：改 `sound` / `guideSeen` / 收藏夹 / 改名都是允许的
+   （这些不影响任何资产）。`giftDay` 已加"只认今天 + 只增不减"，`freeUsed` 与
+   `market.baseAt`（真正的每日额度）由服务端派生字段兜住。
+5. **`game/clamp.py` 的已知缺口**（本轮未动该文件）：网页端"市场领取"曾是纯客户端
+   行为，其增量会被钳制削掉 —— 本轮构建期已经把网页端市场领取入口删掉，缺口随之关闭。

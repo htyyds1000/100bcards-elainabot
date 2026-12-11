@@ -344,12 +344,18 @@ def put_authority(openid, save, revision, lease=None) -> dict:
             runtime.log.warning(f'权威合并失败，按服务端原样处理（{key}）：{error}')
             plan = {'save': authoritative, 'mode': 'bare', 'reason': 'error',
                     'pack': '', 'cards': [], 'gained': [], 'ignored': [],
-                    'cosmetic': {'applied': [], 'dropped': []}, 'needs_legacy': False}
+                    'cosmetic': {'applied': [], 'dropped': []}, 'needs_legacy': False,
+                    'mismatch': None}
         merged = plan.get('save')
         if not isinstance(merged, dict):
             merged = authoritative
         mode = str(plan.get('mode') or 'bare')
         gained = [str(item) for item in (plan.get('gained') or [])]
+        if plan.get('mismatch'):
+            # 客户端说抽到的卡 ≠ 服务端回放出来的卡：留一条 draw_replay_mismatch
+            # （默认以回放为准；``security.replay_mismatch=bounded`` 时已退回有界接受）
+            authority.audit_replay_mismatch(key, plan.get('mismatch') or {},
+                                            pack=str(plan.get('pack') or ''))
         require_lease = require_lease_for_draw()
         # ---- 判不了的包：有界接受（宁可放过，也不删玩家的卡）----
         if plan.get('needs_legacy') and lease:
@@ -363,9 +369,10 @@ def put_authority(openid, save, revision, lease=None) -> dict:
                         'ignored': gained,
                         'cosmetic': plan.get('cosmetic') or {}}
             merged, mode = legacy, 'legacy'
-        elif not require_lease:
+        elif not require_lease and mode != 'lease':
             # 调试口径（security.require_lease_for_draw=false）：退回有界接受，
             # 只记日志、不硬性丢弃 —— 上线观察期 / 应急回滚用。
+            # （带回放结果的写回仍然按回放结算：那是**更强**的验证，没必要退让。）
             legacy = _legacy_merge(key, incoming, authoritative)
             if legacy is not None:
                 merged, mode = legacy, 'legacy-debug'
@@ -384,7 +391,9 @@ def put_authority(openid, save, revision, lease=None) -> dict:
         saved = store.put_save(key, final)
         _write_revision(key, current + 1)
         _snapshot_baseline(key, saved)
-        kept = set(authority._keys_of(saved)) if hasattr(authority, '_keys_of') else set()
+        merged_keys = saved.get('keys')
+        kept = {key for key in merged_keys if isinstance(key, str)} \
+            if isinstance(merged_keys, list) else set()
         ignored = [card for card in gained if card not in kept]
         cosmetic = plan.get('cosmetic') if isinstance(plan.get('cosmetic'), dict) else {}
         if cosmetic.get('applied') or cosmetic.get('dropped'):
